@@ -11,6 +11,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 agora-client = { path = "../agora-client" }
 
+[features]
+# Tor inside the library (Arti): apps need no Orbot / tor binary ("network":"embedded", the default).
+default = ["embedded-tor"]
+embedded-tor = ["agora-client/embedded-tor"]
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile = "3"

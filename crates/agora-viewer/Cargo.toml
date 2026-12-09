@@ -1,0 +1,17 @@
+[package]
+name = "agora-viewer"
+description = "Read-only public web viewer for Agora communities: no account, no JavaScript, no third-party requests; every event signature-verified before rendering."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agora-proto = { path = "../agora-proto" }
+agora-core = { path = "../agora-core" }
+agora-client = { path = "../agora-client" }
+agora-net = { path = "../agora-net" }
+tokio.workspace = true
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query"] }
+futures-util = "0.3"
+
+[dev-dependencies]

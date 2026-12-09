@@ -19,9 +19,10 @@ struct Cli {
     /// Encrypted store file.
     #[arg(long, env = "AGORA_STORE", default_value = "agora.store")]
     store: PathBuf,
-    /// Tor SOCKS5 address.
-    #[arg(long, env = "AGORA_TOR", default_value = "127.0.0.1:9050")]
-    tor: std::net::SocketAddr,
+    /// Use an existing Tor (SOCKS5 address, e.g. 127.0.0.1:9050 for a system tor or
+    /// 127.0.0.1:9150 for Tor Browser). Without it Agora runs Tor itself, built in.
+    #[arg(long, env = "AGORA_TOR")]
+    tor: Option<std::net::SocketAddr>,
     /// DEVELOPMENT ONLY: connect directly to loopback relays instead of Tor.
     #[arg(long)]
     dev_loopback: bool,
@@ -262,19 +263,51 @@ async fn mod_key(a: &mut Agora, me: u32, kind: ModActionKind, community: &str, k
     Ok(())
 }
 
+/// Tor built into the app (Arti), keeping its directory cache next to the store.
+/// It only starts when a command first needs the network.
+#[cfg(feature = "embedded-tor")]
+fn builtin_tor(store: &std::path::Path) -> Network { Network::Embedded(agora_net::embedded::EmbeddedTor::new(&store.with_extension("arti"))) }
+#[cfg(not(feature = "embedded-tor"))]
+fn builtin_tor(_store: &std::path::Path) -> Network { Network::Tor { socks: ([127, 0, 0, 1], 9050).into() } }
+
+/// While the built-in Tor bootstraps, show its progress on an interactive terminal.
+#[cfg(feature = "embedded-tor")]
+fn show_tor_progress(t: std::sync::Arc<agora_net::embedded::EmbeddedTor>) {
+    if !std::io::stderr().is_terminal() { return; }
+    tokio::spawn(async move {
+        let mut shown = false;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if !t.started() { continue; }
+            let p = t.progress();
+            if p >= 100 { if shown { eprintln!("\rconnected to Tor.            "); } break; }
+            if let Some(e) = t.failure() { eprintln!("\rTor: {e}"); break; }
+            eprint!("\rconnecting to Tor (built in)… {p}%");
+            shown = true;
+        }
+    });
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::PanicWipe = cli.cmd { Store::wipe(&cli.store)?; println!("wiped"); return Ok(()); }
-    let net = if cli.dev_loopback { eprintln!("WARNING: --dev-loopback: NOT anonymous, loopback hosts only"); Network::LoopbackDev } else { Network::Tor { socks: cli.tor } };
+    let net = if cli.dev_loopback { eprintln!("WARNING: --dev-loopback: NOT anonymous, loopback hosts only"); Network::LoopbackDev }
+        else if let Some(socks) = cli.tor { Network::Tor { socks } }
+        else { builtin_tor(&cli.store) };
     if let Cmd::Ui { port, managed_tor, ref tor_bin } = cli.cmd {
         let mut net = net;
-        let mut tor = None;
+        let mut tor: Option<Box<dyn agora_net::tor::Bootstrapping>> = None;
         if managed_tor && !cli.dev_loopback {
             let dir = cli.store.with_extension("tor");
             let t = agora_net::tor::ManagedTor::start(&dir, tor_bin).await.with_context(|| format!("starting {tor_bin}"))?;
             net = Network::Tor { socks: t.socks };
-            tor = Some(t);
+            tor = Some(Box::new(t));
+        }
+        #[cfg(feature = "embedded-tor")]
+        if let Network::Embedded(t) = &net {
+            t.start().context("starting the built-in Tor")?;
+            tor = Some(Box::new(t.clone()));
         }
         let opts = Options::new(net);
         // Unlock here only non-interactively; otherwise the browser asks.
@@ -284,6 +317,8 @@ async fn main() -> Result<()> {
         };
         return web::serve(web::Boot { store: cli.store.clone(), opts }, a, port, cli.persona, tor).await;
     }
+    #[cfg(feature = "embedded-tor")]
+    if let Network::Embedded(t) = &net { show_tor_progress(t.clone()); }
     let opts = Options::new(net);
     if let Cmd::Recovery(RecoveryCmd::RestoreKit { file }) = &cli.cmd {
         if cli.store.exists() { bail!("{} already exists; move it away first", cli.store.display()); }

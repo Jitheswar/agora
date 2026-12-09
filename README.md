@@ -20,13 +20,17 @@ Agora is like Reddit: you join communities, post text, links, images, GIFs and v
 
 ## Get started in 5 minutes
 
-### 1. Install Tor
+### 1. Look around first (30 seconds, nothing to install)
 
-Agora sends everything through Tor, so you need Tor running in the background:
+Somebody running an Agora server may have sent you a web link like `https://example.org/v/r/…`. Open it in any browser: it's a **read-only view** of a real community. There is no account and no JavaScript, and the page loads nothing from anywhere else. A banner tells you honestly that reading over the regular web is **not anonymous** (the server sees your IP). The **Open in Agora** box hands you the community link for the app, which joins privately over Tor.
 
-* **Linux:** `sudo apt install tor` (Debian/Ubuntu) or `sudo pacman -S tor` (Arch), then `sudo systemctl start tor`
-* **macOS:** `brew install tor && brew services start tor`
-* **Or** just keep the [Tor Browser](https://www.torproject.org/download/) open, and add `--tor 127.0.0.1:9150` to every `agora` command.
+Or run the demo on your own machine. It starts two servers with a real community (a 60-comment discussion, a public mod log with a removal, an appeal and a ban), the web viewer, and an invite:
+
+```sh
+agora-relay demo            # then open the printed http://127.0.0.1:7780/v/ link
+```
+
+Press Enter to stop one of the two servers and watch everything keep working from the other.
 
 ### 2. Get Agora
 
@@ -43,10 +47,10 @@ sudo cp target/release/agora target/release/agora-media-worker /usr/local/bin/
 ### 3. Open the app
 
 ```sh
-agora ui --managed-tor
+agora ui
 ```
 
-This prints a link like `http://127.0.0.1:41234/login?t=…`. Open it in your browser. (`--managed-tor` starts a private Tor just for Agora. Leave it out if Tor is already running.)
+This prints a link like `http://127.0.0.1:41234/login?t=…`. Open it in your browser. **Tor is built in**: there's nothing else to install, and the first connection takes a few seconds (10–30 s on a typical connection; later starts are faster). If you already run Tor, `--tor 127.0.0.1:9050` (or `9150` for Tor Browser) uses it instead, and `--managed-tor` starts your installed `tor` program.
 
 The first page asks for one thing: a **passphrase** that locks Agora on this device. A strong one is suggested for you. Paste an **invite link** if someone sent you one, and you're in: your anonymous identity is created on your device, and you can read immediately, even while the private connection is still starting. Anything you post meanwhile is sent once it's ready.
 
@@ -197,6 +201,22 @@ agora-relay node up --dir ~/agora-node
 
 It prints your node's `.onion` addresses; a community's moderators add them to the charter, and the next sync copies the community over. See **[docs/OPERATING.md](docs/OPERATING.md)** (and `deploy/agora-node.service` for systemd).
 
+### A cheap seed node with a public demo
+
+The fastest way to get people to try a community is a small, text-only node that also serves the read-only web viewer, so a link you share opens in any browser:
+
+```sh
+agora-relay node init --text-only --dir ~/seed     # media off; 1 GiB of storage, 256 KiB/s, 256 connections
+agora-relay node up --dir ~/seed --demo            # --demo: seed a sample community on first run
+```
+
+1. `node up` prints the onion address, the viewer address (`http://….onion/v/`, and `http://127.0.0.1:7777/v/` locally), and with `--demo` a **starter invite** (`agora://c/…`) and a permalink to a deep reply. They're saved in `~/seed/demo.json`.
+2. To serve the viewer on the regular web too, put a TLS reverse proxy in front of the `/v/` path, or run `agora-relay viewer --relay ws://… --listen 127.0.0.1:8080` anywhere (it reads from any relays, keeps nothing on disk, and checks every signature).
+3. Share a reply's permalink (`/v/r/<id>`) or a community page (`/v/c/<id>`). People read without an account. The page's **Open in Agora** box gives them the invite for the app, where they join over Tor.
+4. Text-only mode refuses every media upload (`403`) and serves no media. Raise the caps in `relay.toml` if your node grows.
+
+For your own community instead of the demo: create it in the app, add your node's onion address to the charter, and share the viewer link and the invite (Communities → **Invite people**).
+
 ## For developers and security reviewers
 
 * **[Protocol](docs/PROTOCOL.md):** Nostr events, kinds, governance, sync and repair
@@ -212,8 +232,9 @@ It prints your node's `.onion` addresses; a community's moderators add them to t
 | `agora-proto` | Nostr event model, Schnorr signatures, NIP-13 PoW, filters, community data model |
 | `agora-core` | governance, trust model, ranking, feed rules, WASM plugins |
 | `agora-media` | metadata stripping, pHash, sandboxed worker (seccomp + Landlock) |
-| `agora-relay` | relay + Blossom media server with policy and operator admin |
-| `agora-net` | swappable transport: Tor SOCKS5, loopback dev transport |
+| `agora-relay` | relay + Blossom media server with policy and operator admin; `node`, `viewer`, `demo` |
+| `agora-viewer` | read-only public web viewer: permalinks, threads, mod logs, no JavaScript, signatures checked |
+| `agora-net` | swappable transport: built-in Tor (Arti), Tor SOCKS5, loopback dev transport |
 | `agora-client` | encrypted store, personas, relay pool with failover and repair |
 | `agora-cli` | the `agora` command and the local browser UI (`agora ui`) |
 | `agora-ffi` | C ABI (JSON in/out) for embedding the client in Android, iOS or other languages |
@@ -229,6 +250,8 @@ cargo clippy --workspace --all-targets -- -D warnings          # must be clean
 scripts/lowend-bench.sh                                       # low-end device benchmark (needs systemd user scopes)
 cargo run --release -p agora-sim -- 5                         # red-team report
 cargo test -p agora-e2e --test journey                        # the cold-start journey: invite → search → post → lose device → recover → self-host → failover
+cargo test -p agora-e2e --test viewer                         # web viewer: deep-reply permalink, tampering, failover; text-only node; demo
+cargo test -p agora-e2e --test embedded_tor                   # built-in Tor end to end, with no tor daemon (needs the Tor network)
 (cd crates/agora-desktop && cargo build --release)            # the native desktop app
 ```
 

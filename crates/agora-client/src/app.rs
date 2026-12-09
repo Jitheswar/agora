@@ -37,6 +37,10 @@ fn msg<T>(s: impl Into<String>) -> Result<T> { Err(Error::Msg(s.into())) }
 pub enum Network {
     /// All traffic through Tor's SOCKS port (privacy mode; the only mode for real use).
     Tor { socks: std::net::SocketAddr },
+    /// Tor inside this process (Arti): the default when no external Tor is given.
+    /// Same isolation and remote-DNS guarantees as Tor; starts on first use.
+    #[cfg(feature = "embedded-tor")]
+    Embedded(Arc<agora_net::embedded::EmbeddedTor>),
     /// Loopback-only, for local development and tests. Refuses any other host.
     LoopbackDev,
 }
@@ -157,7 +161,12 @@ fn rand_below(n: u64) -> u64 { if n == 0 { 0 } else { rand::Rng::gen_range(&mut 
 
 impl Agora {
     fn transport(net: &Network) -> Arc<dyn Transport> {
-        match net { Network::Tor { socks } => Arc::new(TorSocks { proxy: *socks }), Network::LoopbackDev => Arc::new(Loopback) }
+        match net {
+            Network::Tor { socks } => Arc::new(TorSocks { proxy: *socks }),
+            #[cfg(feature = "embedded-tor")]
+            Network::Embedded(t) => t.clone(),
+            Network::LoopbackDev => Arc::new(Loopback),
+        }
     }
 
     pub fn create(path: &Path, pass: &[u8], opts: Options) -> Result<Self> {

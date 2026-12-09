@@ -56,6 +56,21 @@ In addition, the default cache budget dropped from 64 MiB to 32 MiB, and data-sa
 * Thumbnails are hidden.
 * Feed pages lazy-load images below the first six.
 
+## Built-in Tor (Arti): size and start-up
+
+Measured 2026-12-10 on x86-64, release builds:
+
+| | without built-in Tor | with built-in Tor (default) |
+|---|---|---|
+| `agora` CLI + browser UI | 8.0 MB | 18.0 MB |
+| `libagora_ffi.so` | n/a | 14.6 MB |
+
+* **Cold bootstrap** (empty `<store>.arti/`): 9.4 s on a home connection. In the E2E tests it took 10–40 s, while also publishing two onion services. It downloads about 2–3 MB of directory data (consensus and microdescriptors), which matters on metered mobile data.
+* **Warm start** reuses the cached directory, and the client is usable as soon as a circuit is built. Until then, the app reads the encrypted cache and queues actions, as with the managed Tor.
+* **Memory:** Arti keeps the directory in memory (tens of MiB). It wasn't measured under the 256 MiB cgroup yet. Low-memory phones that already run Orbot can use `"network":"tor"` instead.
+* **Battery and background:** circuits stay open while a session lives. Mobile apps should close the session (or let the OS) when idle; the next start is a warm start.
+* Commands that don't touch the network (`init`, `feed`, `show`, `saved`, …) never start Tor (tested in `embedded_tor.rs`).
+
 ## What was not measured
 
 * No physical phone, ARM build or ARM emulator was available in this environment, so the figures come from a throttled x86 core.

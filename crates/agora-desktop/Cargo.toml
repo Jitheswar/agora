@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = "0.2.2"
-agora-client = { path = "../agora-client" }
+agora-client = { path = "../agora-client", features = ["embedded-tor"] }
 agora-net = { path = "../agora-net" }
 serde_json = "1"
 unicode-segmentation = "1"

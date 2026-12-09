@@ -9,6 +9,20 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+/// A Tor the app runs itself (a managed tor process or the embedded one):
+/// the UI shows its bootstrap progress and lets the user read cached content meanwhile.
+pub trait Bootstrapping: Send {
+    /// 0..=100; 100 means circuits can be built.
+    fn progress(&mut self) -> u8;
+    /// Some(reason) once it stopped and will make no more progress.
+    fn stopped(&mut self) -> Option<String>;
+}
+
+impl Bootstrapping for ManagedTor {
+    fn progress(&mut self) -> u8 { ManagedTor::progress(self) }
+    fn stopped(&mut self) -> Option<String> { self.exited().then(|| "the tor process exited; see tor.log next to your store".into()) }
+}
+
 pub struct ManagedTor { child: tokio::process::Child, pub socks: SocketAddr, log: PathBuf }
 
 /// Is a "tor" executable available on PATH (or at the given path)?

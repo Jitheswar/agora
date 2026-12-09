@@ -16,6 +16,33 @@ pub struct Config {
     pub time: TimePolicy,
     pub media: Media,
     pub storage: Storage,
+    pub viewer: Viewer,
+}
+
+/// The read-only public web viewer (crates/agora-viewer), served at /v/.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Viewer {
+    /// Serve the viewer at /v/ on the relay's own address (e.g. its .onion).
+    pub enabled: bool,
+    /// Also serve ONLY the viewer on this address, e.g. "0.0.0.0:8080" for the
+    /// regular web (pages then say they are not anonymous). None = no extra listener.
+    pub listen: Option<String>,
+    /// More relays to read from (failover). This relay itself is always read first.
+    pub relays: Vec<String>,
+    /// Tor SOCKS5 address for reading non-local relays (`node up` sets this when needed).
+    pub tor_socks: Option<String>,
+    /// This node's .onion URL, offered to web readers for anonymous reading (`node up` sets it).
+    pub onion_url: Option<String>,
+    /// Seconds a rendered page is reused.
+    pub cache_secs: u64,
+    /// Pages rendered from the relays per second (cache hits are free).
+    pub renders_per_sec: u32,
+    /// Let search engines index pages (default off: X-Robots-Tag noindex).
+    pub allow_indexing: bool,
+}
+impl Default for Viewer {
+    fn default() -> Self { Self { enabled: false, listen: None, relays: vec![], tor_socks: None, onion_url: None, cache_secs: 15, renders_per_sec: 20, allow_indexing: false } }
 }
 
 /// Disk caps. When the event database is full, only governance events (charters,
@@ -96,7 +123,7 @@ pub struct Media {
 impl Default for Config {
     fn default() -> Self {
         Self { listen: "127.0.0.1:7777".into(), data_dir: "./agora-relay-data".into(), public_url: "http://127.0.0.1:7777".into(), name: "agora relay".into(),
-            limits: Limits::default(), pow: Pow::default(), time: TimePolicy::default(), media: Media::default(), storage: Storage::default() }
+            limits: Limits::default(), pow: Pow::default(), time: TimePolicy::default(), media: Media::default(), storage: Storage::default(), viewer: Viewer::default() }
     }
 }
 impl Default for Limits {

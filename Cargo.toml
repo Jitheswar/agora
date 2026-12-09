@@ -12,6 +12,7 @@ members = [
   "crates/agora-e2e",
   "crates/agora-sim",
   "crates/agora-cli",
+  "crates/agora-viewer",
   "crates/agora-release",
 ]
 

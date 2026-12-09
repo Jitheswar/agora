@@ -1,5 +1,6 @@
 //! Agora client core. The CLI (and any future GUI) is a thin layer over [app::Agora].
 pub mod app;
+pub mod html;
 pub mod keystore;
 pub mod links;
 pub mod media;

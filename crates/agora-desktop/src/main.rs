@@ -434,7 +434,7 @@ fn config() -> Value {
             "--tor" => tor = args.next(),
             "--managed-tor" => managed = true,
             "--tor-bin" => tor_bin = args.next().unwrap_or(tor_bin),
-            "--help" | "-h" => { println!("agora-desktop [--store PATH] [--managed-tor | --tor HOST:PORT] [--tor-bin PATH] [--dev-loopback]"); std::process::exit(0) }
+            "--help" | "-h" => { println!("agora-desktop [--store PATH] [--tor HOST:PORT | --managed-tor [--tor-bin PATH]] [--dev-loopback]\n\nBy default Agora uses its built-in Tor (nothing else to install). --tor uses an existing Tor SOCKS proxy; --managed-tor starts a tor program."); std::process::exit(0) }
             o => { eprintln!("unknown argument {o}"); std::process::exit(2) }
         }
     }
@@ -444,7 +444,7 @@ fn config() -> Value {
         { use std::os::unix::fs::PermissionsExt; if p == data { let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)); } }
     }
     let network = if loopback { eprintln!("WARNING: --dev-loopback: NOT anonymous, loopback hosts only"); "loopback" }
-        else if managed || (tor.is_none() && agora_net::tor::available(&tor_bin)) { "managed" } else { "tor" };
+        else if managed { "managed" } else if tor.is_some() { "tor" } else { "embedded" };
     json!({ "store": store, "network": network, "socks": tor.unwrap_or_else(|| "127.0.0.1:9050".into()), "tor_bin": tor_bin })
 }
 

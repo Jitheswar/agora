@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 agora-proto = { path = "../agora-proto" }
 agora-media = { path = "../agora-media" }
+agora-viewer = { path = "../agora-viewer" }
+agora-net = { path = "../agora-net" }
+agora-client = { path = "../agora-client" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

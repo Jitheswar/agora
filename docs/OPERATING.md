@@ -32,6 +32,74 @@ agora-relay node status --dir ~/agora-node     # events, blobs, sizes vs. caps, 
 curl -s http://127.0.0.1:7777/health           # {"status":"ok","events":...,"db_bytes":...,"storage_full":false,...}
 ```
 
+### Text-only seed node
+
+```sh
+agora-relay node init --text-only --dir ~/seed   # then: agora-relay node up --dir ~/seed [--demo]
+```
+
+A seed node is the cheapest useful node: text only, with the web viewer on. Compared with the
+defaults, `relay.toml` gets:
+
+* `[media] enabled = false`: `PUT /upload` is refused with `403` ("this server is text-only") before any byte is parsed, and `/<sha256>` returns `404`. The media worker is never started.
+* Tighter limits: `max_db_mb = 1024`, Tor `bandwidth_kib = 256`, `max_connections = 256`, `global_events_per_sec = 50`.
+* `[viewer] enabled = true` with `renders_per_sec = 5`.
+
+When the database is full, only governance events are accepted, so communities can still migrate.
+
+`--demo` (on `node up`) seeds a sample community on first run: two moderators, a welcome post, a
+60-comment discussion with a 10-level reply chain, votes, and a mod log with a removal, an appeal
+and reinstatement, a spam removal and a ban. It prints, and saves to `demo.json`, the community
+id, a **starter invite** (`agora://c/<id>?r=ws://<onion>`) and a deep-reply permalink. Share the
+viewer link for people to read and the invite for people to join in the app. The demo is ordinary
+signed content; delete it with `admin block-event`, or start without `--demo`.
+
+To try everything on one machine, `agora-relay demo [--dir agora-demo] [--port 7780]` runs two
+text-only relays (ports 7780 and 7781) with the demo content and viewers, and prints the links
+and the invite. Press Enter to stop or restart relay A and watch the viewer and the app fail over.
+
+### Web viewer
+
+A read-only HTML view of communities: no account, no JavaScript, no cookies, nothing from other
+origins, signatures and moderation verified as in the app (THREAT_MODEL, "Public web viewer").
+
+| URL | page |
+|---|---|
+| `/v/` | communities on this server |
+| `/v/c/<community>` (`?sort=hot\|new\|top`) | a community's posts, rules and moderators |
+| `/v/c/<community>/modlog` | the public mod log |
+| `/v/p/<post>` (`?focus=<comment>`) | a post and its full thread, the focused reply highlighted |
+| `/v/r/<comment>` | a reply permalink: the reply highlighted, its ancestors, its direct replies, and "View full thread" |
+| `/v/e/<id>` | redirects any event id to its page |
+
+Turn it on in `relay.toml` (a node's `relay.toml` already has the section):
+
+```toml
+[viewer]
+enabled = true
+# listen = "0.0.0.0:8080"   # optional extra listener for the viewer only (e.g. behind a TLS proxy)
+relays = []                  # other relays to read from (the node's own relay is always first)
+# tor_socks = "127.0.0.1:9050"      # how to reach non-local relays (node up sets this to its own Tor)
+# onion_url = "http://<x>.onion"    # shown to clearnet readers; node up fills it in
+cache_secs = 15
+renders_per_sec = 20
+allow_indexing = false       # true: let search engines index (X-Robots-Tag otherwise says noindex)
+```
+
+On a node, the viewer is served on the relay's port under `/v/` (so on the onion address too), and
+a browser opening the node's root is redirected there. Readers on the `.onion` see a "reading over
+Tor" banner; everyone else sees "not anonymous" and the onion address. To put it on the regular web,
+proxy only `/v/` from a TLS reverse proxy (pass the `Host` header through), or run a viewer anywhere
+with no database at all:
+
+```sh
+agora-relay viewer --listen 127.0.0.1:8080 --relay ws://<onion-a>.onion --relay ws://<onion-b>.onion \
+    --tor 127.0.0.1:9050 --onion-url http://<onion-a>.onion --name "my community, read-only"
+```
+
+It fails over between the relays, drops anything with a bad signature, and keeps only a short
+in-memory cache.
+
 For a server, `deploy/agora-node.service` is a hardened systemd unit for `node up`
 (install the binaries, `useradd --system agora`, then `systemctl enable --now agora-node`).
 

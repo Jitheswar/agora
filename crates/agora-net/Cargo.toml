@@ -16,3 +16,14 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
+futures-util = { version = "0.3", optional = true }
+# Embedded Tor (Arti, pure Rust): no external tor program. rustls+ring like the
+# rest of this crate, bundled SQLite for the directory cache (no system libs).
+arti-client = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls", "onion-service-client", "static-sqlite", "compression"] }
+tor-rtcompat = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls"] }
+tor-linkspec = { version = "0.49", optional = true }
+tor-dircommon = { version = "0.49", optional = true }
+
+[features]
+default = []
+embedded-tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tor-linkspec", "dep:tor-dircommon", "dep:futures-util"]

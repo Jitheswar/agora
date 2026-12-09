@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "agora-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agora-core",
  "agora-media",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "agora-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agora-proto",
  "serde",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agora-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "landlock",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "agora-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "agora-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "k256",
@@ -114,10 +114,13 @@ dependencies = [
 
 [[package]]
 name = "agora-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "agora-client",
  "agora-media",
+ "agora-net",
  "agora-proto",
+ "agora-viewer",
  "anyhow",
  "axum",
  "base64",
@@ -133,6 +136,19 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "agora-viewer"
+version = "0.2.0"
+dependencies = [
+ "agora-client",
+ "agora-core",
+ "agora-net",
+ "agora-proto",
+ "axum",
+ "futures-util",
+ "tokio",
 ]
 
 [[package]]

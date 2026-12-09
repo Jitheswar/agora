@@ -7,10 +7,14 @@
 //!   (ATYP=DOMAIN), never resolved locally, so there are no DNS leaks. Each
 //!   isolation token becomes the SOCKS username, and Tor's IsolateSOCKSAuth
 //!   (on by default) gives each persona its own circuits.
+//! * EmbeddedTor (feature "embedded-tor") - Tor inside the process (Arti), so
+//!   no tor program is needed. Same isolation and remote-DNS guarantees.
 //! * Loopback - development/tests only; refuses every non-loopback destination.
 //!
 //! A new network (e.g. Alternet, I2P, a mixnet) only has to implement Transport:
 //! the WebSocket and HTTP layers above it are transport-agnostic.
+#[cfg(feature = "embedded-tor")]
+pub mod embedded;
 pub mod http;
 pub mod socks;
 pub mod tor;
@@ -74,6 +78,24 @@ impl Transport for Loopback {
     fn is_anonymous(&self) -> bool { false }
 }
 
+/// For servers (the public web viewer on a relay node): relays on this machine are
+/// reached directly, everything else only through Tor (or not at all without it).
+pub struct LoopbackOrTor { pub tor: Option<TorSocks> }
+
+impl Transport for LoopbackOrTor {
+    fn connect<'a>(&'a self, host: &'a str, port: u16, isolation: &'a str) -> BoxFut<'a, io::Result<BoxStream>> {
+        Box::pin(async move {
+            if is_loopback_host(host) { return Loopback.connect(host, port, isolation).await; }
+            match &self.tor {
+                Some(t) => t.connect(host, port, isolation).await,
+                None => Err(io::Error::new(io::ErrorKind::PermissionDenied, "non-local relay but no Tor configured (viewer.tor_socks)")),
+            }
+        })
+    }
+    fn name(&self) -> &'static str { "loopback+tor" }
+    fn is_anonymous(&self) -> bool { false }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
     #[error("io: {0}")]
@@ -128,6 +150,8 @@ mod tests {
         let e = Loopback.connect("10.0.0.1", 80, "x").await.err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(is_loopback_host("127.0.0.1") && is_loopback_host("[::1]") && !is_loopback_host("127.example.com"));
+        let e = LoopbackOrTor { tor: None }.connect("abc.onion", 80, "x").await.err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "no clearnet fallback for remote relays");
     }
     #[test]
     fn endpoints() {

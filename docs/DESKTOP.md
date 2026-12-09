@@ -15,12 +15,12 @@ workspace** (it has its own `Cargo.lock`):
 cd crates/agora-desktop
 cargo build --release
 ./target/release/agora-desktop                        # store: $XDG_DATA_HOME/agora/agora.store
-./target/release/agora-desktop --managed-tor          # always start a private Tor ('tor' must be installed)
-./target/release/agora-desktop --tor 127.0.0.1:9150   # use Tor Browser's Tor
+./target/release/agora-desktop --tor 127.0.0.1:9150   # use an existing Tor (here: Tor Browser's)
+./target/release/agora-desktop --managed-tor          # start an installed 'tor' program instead
 ```
 
-With no flags, the app starts its own Tor if a `tor` binary is installed, and otherwise uses
-`127.0.0.1:9050` (or `AGORA_TOR`). The first screen creates the identity, or unlocks or restores it.
+With no flags (and no `AGORA_TOR`), the app uses its **built-in Tor** (Arti): nothing else to
+install. Its state lives in `<store>.arti/`. The first screen creates the identity, or unlocks or restores it.
 You can read the local cache right away while Tor connects; actions are queued until it is ready.
 
 ## Privacy properties

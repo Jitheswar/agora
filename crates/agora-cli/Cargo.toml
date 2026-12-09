@@ -22,3 +22,9 @@ rpassword = "7"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "form", "query", "multipart"] }
 serde_urlencoded = "0.7"
 rand.workspace = true
+
+[features]
+# Tor built in (Arti): works with nothing else installed. Build with
+# --no-default-features for a smaller binary that needs an external Tor (--tor).
+default = ["embedded-tor"]
+embedded-tor = ["agora-client/embedded-tor", "agora-net/embedded-tor"]

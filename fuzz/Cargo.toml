@@ -101,3 +101,10 @@ path = "fuzz_targets/recovery.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "viewer_escape"
+path = "fuzz_targets/viewer_escape.rs"
+test = false
+doc = false
+bench = false

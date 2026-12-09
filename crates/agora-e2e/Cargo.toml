@@ -17,8 +17,8 @@ rand.workspace = true
 [dev-dependencies]
 agora-proto = { path = "../agora-proto" }
 agora-core = { path = "../agora-core" }
-agora-client = { path = "../agora-client" }
-agora-net = { path = "../agora-net" }
+agora-client = { path = "../agora-client", features = ["embedded-tor"] }
+agora-net = { path = "../agora-net", features = ["embedded-tor"] }
 tokio.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -28,3 +28,6 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 wat = "1"
 base64 = "0.22"
+# demo content generator (agora_relay::demo) and direct DB tampering (a compromised relay)
+agora-relay = { path = "../agora-relay" }
+rusqlite = { version = "0.43", features = ["bundled"] }

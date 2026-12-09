@@ -83,6 +83,16 @@ viewer's ranking. Mutes are local and never published.
 signer is a **current moderator** in the charter chain the client verified itself after syncing. A
 pack from anyone else can add the community, directories and relays, and its lists only as *warn*.
 
+### Web permalinks (read-only viewer)
+
+A relay with the viewer on (or a standalone `agora-relay viewer`) serves stable, unauthenticated HTML
+URLs. They're derived only from event ids, so any viewer reading the same relays resolves the same link:
+`/v/c/<community>`, `/v/c/<community>/modlog`, `/v/p/<post>[?focus=<comment>]`, `/v/r/<comment>`
+(the reply, its ancestors via `e` tags up to the root `E`, and its direct children), and `/v/e/<id>`
+(redirects any id). Each page offers `agora://c/<community>?r=<relay>…` from the verified charter as
+the hand-off to the app. The viewer is a client: it applies the same verification and moderation rules
+as section "Governance" and never writes events.
+
 ### Links and invites
 
 * `agora://c/<community-id>?r=<pct-encoded relay>&r=...`: a plain community link (≤ 8 relays).

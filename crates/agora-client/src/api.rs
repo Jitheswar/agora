@@ -10,6 +10,7 @@
 //! clearnet. A [Session] may run its own managed Tor; until Tor has bootstrapped
 //! the user can read the cache and actions are signed and queued.
 use crate::app::{Agora, InviteOpts, LinkPreview, Network, Options};
+use agora_net::tor::Bootstrapping;
 use agora_core::labels::{ListAction, Subscription};
 use agora_core::rank::Sort;
 use agora_proto::social::ObjRef;
@@ -24,7 +25,9 @@ use std::sync::Arc;
 pub struct Config {
     /// Path of the encrypted store.
     pub store: PathBuf,
-    /// "tor" (default: an existing Tor at socks), "managed" (start our own), "loopback" (dev only).
+    /// "embedded" (default when built with embedded Tor: Tor inside the app, nothing
+    /// to install), "tor" (an existing Tor at socks, e.g. Orbot or Tor Browser),
+    /// "managed" (start a tor program), "loopback" (dev only).
     #[serde(default = "default_net")]
     pub network: String,
     #[serde(default = "default_socks")]
@@ -32,7 +35,7 @@ pub struct Config {
     #[serde(default = "default_tor_bin")]
     pub tor_bin: String,
 }
-fn default_net() -> String { "tor".into() }
+fn default_net() -> String { if cfg!(feature = "embedded-tor") { "embedded".into() } else { "tor".into() } }
 fn default_socks() -> String { "127.0.0.1:9050".into() }
 fn default_tor_bin() -> String { "tor".into() }
 
@@ -57,12 +60,18 @@ impl Session {
     pub fn new(config_json: &str) -> std::result::Result<Self, String> {
         let cfg: Config = serde_json::from_str(config_json).map_err(e)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(e)?;
-        let (net, tor) = match cfg.network.as_str() {
+        let (net, tor): (Network, Option<Box<dyn Bootstrapping>>) = match cfg.network.as_str() {
             "loopback" => (Network::LoopbackDev, None),
             "tor" => (Network::Tor { socks: cfg.socks.parse().map_err(|_| "socks: expected host:port".to_string())? }, None),
             "managed" => {
                 let t = rt.block_on(agora_net::tor::ManagedTor::start(&cfg.store.with_extension("tor"), &cfg.tor_bin)).map_err(|x| format!("starting Tor: {x}"))?;
-                (Network::Tor { socks: t.socks }, Some(t))
+                (Network::Tor { socks: t.socks }, Some(Box::new(t)))
+            }
+            #[cfg(feature = "embedded-tor")]
+            "embedded" => {
+                let t = agora_net::embedded::EmbeddedTor::new(&cfg.store.with_extension("arti"));
+                rt.block_on(async { t.start() }).map_err(|x| format!("starting Tor: {x}"))?;
+                (Network::Embedded(t.clone()), Some(Box::new(t)))
             }
             o => return Err(format!("unknown network {o}")),
         };
@@ -72,7 +81,7 @@ impl Session {
             rt.spawn(async move {
                 loop {
                     i.tor_pct.store(t.progress(), Ordering::Relaxed);
-                    if t.exited() { break; }
+                    if t.stopped().is_some() { break; }
                     if t.progress() >= 100 { if let Some(a) = i.a.lock().await.as_mut() { if !a.is_online() { let _ = a.go_online().await; } } }
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }

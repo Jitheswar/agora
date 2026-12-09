@@ -7,7 +7,7 @@ Tor only, one isolation token per persona, encrypted store, media parsed only in
 ```c
 #include "agora.h"   /* crates/agora-ffi/include/agora.h */
 char *err = NULL;
-AgoraSession *s = agora_session_new("{\"store\":\"/data/.../agora.store\",\"network\":\"tor\",\"socks\":\"127.0.0.1:9050\"}", &err);
+AgoraSession *s = agora_session_new("{\"store\":\"/data/.../agora.store\"}", &err);   /* built-in Tor */
 char *r = agora_call(s, "{\"op\":\"status\"}");   /* {"ok":{...}} or {"error":"..."} */
 agora_string_free(r);
 agora_session_free(s);                            /* saves and locks */
@@ -16,7 +16,8 @@ agora_session_free(s);                            /* saves and locks */
 * Calls block. Run them off the UI thread. A session is thread-safe.
 * Strings are UTF-8. Free every returned string with `agora_string_free`.
 * Panics never cross the boundary; they come back as `{"error":"internal error"}`.
-* `network`: `tor` uses an existing SOCKS port (Orbot on Android, Tor.framework on iOS, or a system Tor); `managed` starts a `tor` binary itself; `loopback` is for tests only.
+* `network`: `embedded` (the default) runs Tor inside the library (Arti): no Orbot, no tor binary, state in `<store>.arti/`. `tor` uses an existing SOCKS port (`"socks":"127.0.0.1:9050"`; Orbot on Android, or a system Tor), `managed` starts a `tor` binary itself, and `loopback` is for tests only.
+* Built-in Tor on phones: it adds about 10 MB to the library (`libagora_ffi.so` is 14.6 MB on x86-64). The first bootstrap downloads 2–3 MB of directory data and takes 10–30 s (longer on slow mobile links); later starts reuse `<store>.arti/`. It keeps circuits open while the session lives, so on Android hold a foreground service while syncing and expect the OS to kill idle background sessions. It has not yet been run on a real phone. Built-in Tor doesn't configure bridges yet: where Tor is blocked, use Orbot with bridges and `"network":"tor"`.
 * While Tor bootstraps (`status.tor_progress < 100`) the app can read the local cache. Posts, comments and votes are signed and queued, then sent once Tor is ready.
 
 ## Operations

@@ -119,12 +119,19 @@ pub struct TorProc { pub socks: std::net::SocketAddr, pub onions: Vec<String>, c
 
 impl TorProc {
     /// targets: local ports to publish, each as its own onion service on port 80.
-    pub fn start(dir: &Path, targets: &[u16]) -> Self {
+    pub fn start(dir: &Path, targets: &[u16]) -> Self { Self::start_with(dir, targets, true) }
+
+    /// Publish onion services only: no SOCKS port at all, so a client in the same
+    /// test can't be using this Tor (the embedded-Tor tests rely on that).
+    pub fn start_server_only(dir: &Path, targets: &[u16]) -> Self { Self::start_with(dir, targets, false) }
+
+    fn start_with(dir: &Path, targets: &[u16], socks: bool) -> Self {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap(); }
-        let socks_port = free_port();
-        let mut rc = format!("DataDirectory {}\nSocksPort 127.0.0.1:{socks_port} IsolateSOCKSAuth\nLog notice file {}\n", dir.join("data").display(), dir.join("tor.log").display());
+        let socks_port = if socks { free_port() } else { 0 };
+        let socks_line = if socks { format!("SocksPort 127.0.0.1:{socks_port} IsolateSOCKSAuth") } else { "SocksPort 0".to_string() };
+        let mut rc = format!("DataDirectory {}\n{socks_line}\nLog notice file {}\n", dir.join("data").display(), dir.join("tor.log").display());
         for (i, p) in targets.iter().enumerate() {
             let hs = dir.join(format!("hs{i}"));
             std::fs::create_dir_all(&hs).unwrap();

@@ -12,7 +12,6 @@
 //!   Tor (hash-verified) and served from this origin. External links are shown as
 //!   text to copy into Tor Browser, never as clickable links or embeds.
 use agora_client::links::SafeLink;
-use agora_client::theme::strip_controls;
 use agora_client::store::Store;
 use agora_client::Agora;
 use agora_core::rank::Sort;
@@ -62,21 +61,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// HTML-escape after removing terminal/control characters.
-pub fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in strip_controls(s).chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&#39;"),
-            _ => o.push(c),
-        }
-    }
-    o
-}
+pub use agora_client::html::esc;
 
 fn short(h: &str) -> &str { &h[..10.min(h.len())] }
 
@@ -827,7 +812,7 @@ async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
 /// `a` is None when the store is locked or does not exist yet (the browser shows
 /// the welcome / unlock page). With `tor`, the UI runs its own Tor and lets the user
 /// browse cached content while it bootstraps; actions are queued until it is ready.
-pub async fn serve(boot: Boot, a: Option<Agora>, port: u16, persona: u32, tor: Option<agora_net::tor::ManagedTor>) -> anyhow::Result<()> {
+pub async fn serve(boot: Boot, a: Option<Agora>, port: u16, persona: u32, tor: Option<Box<dyn agora_net::tor::Bootstrapping>>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
     let a = a.map(|mut a| { if tor.is_some() { a.set_online(false); } a });
@@ -838,7 +823,7 @@ pub async fn serve(boot: Boot, a: Option<Agora>, port: u16, persona: u32, tor: O
             loop {
                 let p = t.progress();
                 bg.tor_pct.store(p, Ordering::Relaxed);
-                if t.exited() { eprintln!("Tor stopped; Agora keeps working offline. See the tor.log next to your store."); break; }
+                if let Some(why) = t.stopped() { eprintln!("Tor stopped ({why}); Agora keeps working offline."); break; }
                 if p >= 100 {
                     let mut g = bg.a.lock().await;
                     if let Some(a) = g.as_mut() { if !a.is_online() { let _ = a.go_online().await; } }

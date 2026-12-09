@@ -93,7 +93,7 @@ fn record_hit(st: &AppState, kind: &str) {
 
 pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let cfg = &st.policy.cfg;
-    if !cfg.media.enabled { return err(StatusCode::NOT_FOUND, "media disabled"); }
+    if !cfg.media.enabled { return err(StatusCode::FORBIDDEN, "this server is text-only: media uploads are disabled"); }
     if body.len() > cfg.media.max_upload_bytes { return err(StatusCode::PAYLOAD_TOO_LARGE, "too large"); }
     let sha = hex::encode(Sha256::digest(&body));
     let now = unix_now();
@@ -178,6 +178,8 @@ fn parse_name(name: &str) -> Option<String> {
 
 pub async fn get_blob(State(st): State<AppState>, Path(name): Path<String>, method: axum::http::Method) -> Response {
     let Some(sha) = parse_name(&name) else { return err(StatusCode::NOT_FOUND, "not found") };
+    // Text-only: never serve media, even blobs left over from before.
+    if !st.policy.cfg.media.enabled { return err(StatusCode::NOT_FOUND, "not found (text-only server)"); }
     let db = st.policy.db.clone();
     let s2 = sha.clone();
     let row = tokio::task::spawn_blocking(move || db.with_reader(2000, |c| {

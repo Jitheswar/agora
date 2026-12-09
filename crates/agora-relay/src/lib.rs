@@ -3,6 +3,7 @@
 pub mod blossom;
 pub mod config;
 pub mod db;
+pub mod demo;
 pub mod policy;
 pub mod node;
 pub mod ratelimit;
@@ -69,9 +70,13 @@ async fn root(State(st): State<AppState>, headers: HeaderMap, ws: Option<WebSock
         let max = st.policy.cfg.limits.max_message_bytes;
         return ws.max_message_size(max).max_frame_size(max).on_upgrade(move |s| ws::handle(s, st));
     }
-    let wants_info = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("application/nostr+json"));
-    if wants_info {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if accept.contains("application/nostr+json") {
         return ([(header::CONTENT_TYPE, "application/nostr+json"), (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], nip11(&st).to_string()).into_response();
+    }
+    // A browser opening the node's address lands on the read-only viewer.
+    if st.policy.cfg.viewer.enabled && accept.contains("text/html") {
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, "/v/")]).into_response();
     }
     (StatusCode::OK, "agora relay\n").into_response()
 }
@@ -101,20 +106,43 @@ async fn health(State(st): State<AppState>) -> Response {
     }
 }
 
-pub fn router(st: AppState) -> Router {
+pub fn router(st: AppState) -> Router { router_with(st, None) }
+
+/// The relay's routes, plus the read-only viewer at /v/ when given one.
+pub fn router_with(st: AppState, viewer: Option<Arc<agora_viewer::Viewer>>) -> Router {
     let max_upload = st.policy.cfg.media.max_upload_bytes;
-    Router::new()
+    let relay = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
         .route("/upload", put(blossom::upload).layer(axum::extract::DefaultBodyLimit::max(max_upload)))
         .route("/:name", get(blossom::get_blob).head(blossom::get_blob).delete(blossom::delete_blob))
-        .with_state(st)
+        .with_state(st);
+    match viewer { Some(v) => agora_viewer::router(v).merge(relay), None => relay }
+}
+
+/// The viewer for this relay: reads this relay first (over loopback), then any
+/// configured extra relays (through Tor if they aren't local).
+pub fn make_viewer(cfg: &config::Config, own: std::net::SocketAddr) -> anyhow::Result<Arc<agora_viewer::Viewer>> {
+    let v = &cfg.viewer;
+    let host = if own.ip().is_unspecified() { if own.is_ipv4() { "127.0.0.1".to_string() } else { "[::1]".to_string() } } else if own.is_ipv6() { format!("[{}]", own.ip()) } else { own.ip().to_string() };
+    let mut relays = vec![format!("ws://{host}:{}", own.port())];
+    for r in &v.relays { if !relays.contains(r) { relays.push(r.clone()); } }
+    let tor = match &v.tor_socks { Some(s) => Some(agora_net::TorSocks { proxy: s.parse().map_err(|_| anyhow::anyhow!("viewer.tor_socks: expected host:port"))? }), None => None };
+    let vc = agora_viewer::ViewerConfig { relays, name: cfg.name.clone(), onion_url: v.onion_url.clone(), cache_secs: v.cache_secs, allow_indexing: v.allow_indexing, renders_per_sec: v.renders_per_sec, ..Default::default() };
+    Ok(agora_viewer::Viewer::new(vc, Arc::new(agora_net::LoopbackOrTor { tor })))
 }
 
 /// Bind and serve until the process is killed. Prints "listening on <addr>" to stdout.
 pub async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
+    let viewer = if cfg.viewer.enabled { Some(make_viewer(&cfg, addr)?) } else { None };
+    if let (Some(v), Some(l)) = (&viewer, cfg.viewer.listen.clone()) {
+        let vl = tokio::net::TcpListener::bind(&l).await?;
+        println!("viewer listening on {}", vl.local_addr()?);
+        let app = agora_viewer::standalone_router(v.clone());
+        tokio::spawn(async move { let _ = axum::serve(vl, app).await; });
+    }
     let hl = cfg.media.hashlist_dir.clone();
     let st = AppState::new(cfg)?;
     if let Some(dir) = hl {
@@ -132,6 +160,9 @@ pub async fn serve(cfg: config::Config) -> anyhow::Result<()> {
         });
     }
     println!("listening on {addr}");
-    axum::serve(listener, router(st)).await?;
+    if viewer.is_some() { println!("viewer at http://{addr}/v/"); }
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    axum::serve(listener, router_with(st, viewer)).await?;
     Ok(())
 }
