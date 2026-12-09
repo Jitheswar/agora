@@ -62,3 +62,20 @@ In addition, the default cache budget dropped from 64 MiB to 32 MiB, and data-sa
 * **Proof-of-work.** The x86 core uses SHA-NI; ARMv8 phones have SHA-256 instructions too (`sha2` uses them on aarch64). Per-clock throughput is in the same range, but this wasn't measured.
 * **Android.** Agora is plain Rust with no platform code except the media sandbox, which needs Linux seccomp and Landlock (available on Android ≥ 13 kernels). It *should* run under Termux, alongside Termux's `tor` package, but this hasn't been tested.
 * **No native app.** A native mobile app would embed `agora-client`; one doesn't exist yet.
+
+
+## ARM64 build check
+
+The workspace cross-compiles to `aarch64-unknown-linux-musl` using only the clang and lld already installed (static binaries: `agora`, `agora-media-worker`, `lowend-bench`):
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+printf '#!/bin/sh\nexec clang --target=aarch64-linux-musl "$@"\n' > /tmp/cc-arm && chmod +x /tmp/cc-arm
+CC_aarch64_unknown_linux_musl=/tmp/cc-arm AR_aarch64_unknown_linux_musl=llvm-ar \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C linker-flavor=ld.lld' \
+cargo build --release --target aarch64-unknown-linux-musl -p agora-cli -p agora-media -p agora-e2e \
+  --bin agora --bin agora-media-worker --bin lowend-bench
+```
+
+This found and fixed a glibc-only type in the media sandbox's rlimit code, which broke musl and Android (bionic) builds. The ARM binaries have **not been run**: there was no ARM device or emulator here. To measure on a phone, copy them to an ARM64 Linux device or Termux and run `lowend-bench gen` then `lowend-bench run`.

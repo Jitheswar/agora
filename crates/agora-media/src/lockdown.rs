@@ -72,7 +72,13 @@ fn err(what: &str) -> MediaError {
     MediaError::Sandbox(format!("{what}: {}", std::io::Error::last_os_error()))
 }
 
-fn set_rlimit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) -> Result<(), MediaError> {
+/// glibc types the resource as `__rlimit_resource_t`; musl and Android's bionic use `c_int`.
+#[cfg(target_env = "gnu")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type RlimitResource = libc::c_int;
+
+fn set_rlimit(resource: RlimitResource, soft: u64, hard: u64) -> Result<(), MediaError> {
     let lim = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
     // SAFETY: `lim` is a valid, initialised rlimit living for the duration of the call; setrlimit
     // only reads it.
