@@ -45,7 +45,7 @@ fn gen(dir: &Path) {
     let keys: Vec<Keys> = (0..USERS).map(|_| Keys::generate()).collect();
     let joined: Vec<u64> = (0..USERS).map(|i| if i == 0 { now - 90 * day } else { now - rng.gen_range(1..60) * day - rng.gen_range(0..day) }).collect();
     let ins = |a: &mut Agora, ev: agora_proto::Event, seen: u64| { a.store.insert(ev, Some(RELAY), seen, false); };
-    let charter = Charter { name: "Benchmark City".into(), about: "A big, busy community".into(), rules: "be kind".into(), mods: vec![keys[0].public()], threshold: 1, relays: vec![RELAY.into()], media: vec![] };
+    let charter = Charter { name: "Benchmark City".into(), about: "A big, busy community".into(), rules: "be kind".into(), mods: vec![keys[0].public()], threshold: 1, relays: vec![RELAY.into()], media: vec![], lists: vec![] };
     let g = model::genesis(keys[0].public(), joined[0], &charter).sign(&keys[0]).unwrap();
     let c = g.id;
     ins(&mut a, g, joined[0]);

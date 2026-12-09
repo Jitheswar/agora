@@ -41,7 +41,7 @@ async fn delayed_send_hides_action_time_and_still_delivers() {
     let r = RelayProc::start(&tmp.path().join("r"), free_port(), "");
     let mut a = client(tmp.path(), "alice");
     let mut b = client(tmp.path(), "bob");
-    let c = a.create_community(0, Charter { name: "d".into(), about: String::new(), rules: String::new(), mods: vec![a.keys(0).unwrap().public()], threshold: 1, relays: vec![r.ws()], media: vec![] }).await.unwrap();
+    let c = a.create_community(0, Charter { name: "d".into(), about: String::new(), rules: String::new(), mods: vec![a.keys(0).unwrap().public()], threshold: 1, relays: vec![r.ws()], media: vec![], lists: vec![] }).await.unwrap();
     b.join(c, vec![r.ws()]).await.unwrap();
     a.store.data.settings.send_delay_mean_secs = 3;
     // Retry until a draw gives a non-zero delay (P(delay=0) = P(U > e^-1/6) ~ 15%).
@@ -81,7 +81,7 @@ async fn strip_audio_removes_the_audio_track_before_upload() {
     assert!(probe(&mp4).contains("audio"));
     let r = RelayProc::start(&tmp.path().join("r"), free_port(), "");
     let mut a = client(tmp.path(), "alice");
-    let c = a.create_community(0, Charter { name: "v".into(), about: String::new(), rules: String::new(), mods: vec![a.keys(0).unwrap().public()], threshold: 1, relays: vec![r.ws()], media: vec![r.http()] }).await.unwrap();
+    let c = a.create_community(0, Charter { name: "v".into(), about: String::new(), rules: String::new(), mods: vec![a.keys(0).unwrap().public()], threshold: 1, relays: vec![r.ws()], media: vec![r.http()], lists: vec![] }).await.unwrap();
     let bytes = std::fs::read(&mp4).unwrap();
     for (strip, expect_audio) in [(false, true), (true, false)] {
         a.store.data.settings.strip_audio = strip;

@@ -87,3 +87,17 @@ path = "fuzz_targets/blossom_auth.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "social"
+path = "fuzz_targets/social.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery"
+path = "fuzz_targets/recovery.rs"
+test = false
+doc = false
+bench = false

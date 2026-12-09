@@ -41,3 +41,27 @@ fn only_agora_net_touches_the_network() {
     }
     assert!(violations.is_empty(), "outbound networking outside agora-net:\n{}", violations.join("\n"));
 }
+
+/// The GPUI desktop client: GPUI's HTTP client must be the blocking one, and the
+/// app must never open URLs or load images/SVGs from URIs (all content is text).
+#[test]
+fn desktop_never_loads_remote_content() {
+    let src = agora_e2e::workspace_root().join("crates/agora-desktop/src");
+    if !src.exists() { return; }
+    let mut files = vec![];
+    rs_files(&src, &mut files);
+    let mut all = String::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in ["open_url", "Resource::Uri", "ImageSource::Uri", "img(", "svg()", "SharedUri", "reveal_path", "open_with_system"] {
+                assert!(!code.contains(pat), "{}:{}: remote-content API {pat}: {}", f.display(), i + 1, line.trim());
+            }
+        }
+        all.push_str(&text);
+    }
+    assert!(all.contains("with_http_client(Arc::new(gpui::http_client::BlockedHttpClient::new()))"), "desktop must install BlockedHttpClient");
+    let manifest = std::fs::read_to_string(src.parent().unwrap().join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("[workspace]"), "desktop stays out of the core workspace");
+}

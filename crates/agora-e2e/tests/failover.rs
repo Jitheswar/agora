@@ -52,7 +52,7 @@ async fn failover_moderation_and_recovery() {
     let pk = |a: &Agora| a.personas()[0].pubkey;
 
     // ---- community with 3 mods, 2-of-3 governance, living on 3 relays
-    let charter = Charter { name: "privacy".into(), about: "test".into(), rules: "be kind".into(), mods: vec![pk(&alice), pk(&carol), pk(&moe)], threshold: 2, relays: urls.clone(), media: media.clone() };
+    let charter = Charter { name: "privacy".into(), about: "test".into(), rules: "be kind".into(), mods: vec![pk(&alice), pk(&carol), pk(&moe)], threshold: 2, relays: urls.clone(), media: media.clone(), lists: vec![] };
     let c = alice.create_community(0, charter.clone()).await.unwrap();
     // Bob only knows ONE relay; the charter tells him the rest.
     bob.join(c, vec![urls[1].clone()]).await.unwrap();
@@ -189,7 +189,7 @@ async fn failover_moderation_and_recovery() {
     assert!(st.charter.mods.contains(&erin));
 
     // ---- crosspost into a second community
-    let c2 = carol.create_community(0, Charter { name: "elsewhere".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: urls.clone(), media: media.clone() }).await.unwrap();
+    let c2 = carol.create_community(0, Charter { name: "elsewhere".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: urls.clone(), media: media.clone(), lists: vec![] }).await.unwrap();
     carol.sync(&c).await.unwrap();
     carol.repost(0, post, c2).await.unwrap();
     bob.join(c2, vec![urls[0].clone()]).await.unwrap();

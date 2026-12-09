@@ -36,7 +36,7 @@ async fn socks_isolation_and_remote_dns() {
     a.store.data.settings.publish_jitter_ms = 0;
     a.store.data.settings.persona_switch_secs = 0;
     let p1 = a.new_persona("second").unwrap();
-    let c = a.create_community(0, Charter { name: "iso".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: vec![relay.clone()], media: vec![media.clone()] }).await.unwrap();
+    let c = a.create_community(0, Charter { name: "iso".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: vec![relay.clone()], media: vec![media.clone()], lists: vec![] }).await.unwrap();
     let post = a.post(1, c, "from persona 1", "hello", None, &[png_with_metadata(32, 32, 1)]).await.unwrap();
     assert_eq!(post.accepted(), 1);
     a.sync(&c).await.unwrap();
@@ -103,7 +103,7 @@ async fn real_tor_onion_services_with_failover() {
     bob.store.data.settings.persona_switch_secs = 0;
 
     // onion descriptors take a while to propagate: retry community creation
-    let charter = Charter { name: "onion".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: urls.clone(), media: media.clone() };
+    let charter = Charter { name: "onion".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: urls.clone(), media: media.clone(), lists: vec![] };
     let mut c = None;
     for attempt in 0..12 {
         match alice.create_community(0, charter.clone()).await { Ok(id) => { c = Some(id); break; } Err(e) => { eprintln!("attempt {attempt}: {e}"); alice.pool().reset_health(); tokio::time::sleep(Duration::from_secs(10)).await; } }

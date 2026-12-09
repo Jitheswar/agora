@@ -113,3 +113,81 @@ async fn web_ui_session_only_talks_to_socks() {
     assert!(n >= 4, "saw the UI session's connections ({n})");
     eprintln!("ui leak audit: {n} outbound connections, all to the SOCKS port; 0 DNS lookups");
 }
+
+
+/// The new product flows under the shim: first-run onboarding in the browser,
+/// opening an invite, following a directory and a filter list, server search,
+/// a public Nostr feed, a recovery kit and an invite QR code. Still nothing but
+/// the SOCKS port, no DNS, and the lookups use separate Tor circuits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_and_onboarding_only_talk_to_socks() {
+    use agora_e2e::web::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(so) = shim(tmp.path()) else { eprintln!("SKIP: no C compiler for the LD_PRELOAD shim"); return; };
+    let bins = build_bins();
+    let host = "leak-audit-disc.agora-test-nonexistent";
+    let r = RelayProc::start_public(&tmp.path().join("r"), free_port(), &format!("http://{host}"));
+    let (socks, conns) = fake_socks::spawn(HashMap::from([(host.to_string(), r.port)])).await;
+    let log = tmp.path().join("net.log");
+    let relay = format!("ws://{host}");
+    // The moderator side (CLI, also audited).
+    let ms = tmp.path().join("m.store");
+    let run = |args: &[&str]| -> String {
+        let out = Command::new(bins.join("agora")).env("LD_PRELOAD", &so).env("LEAKCHECK_LOG", &log).env("AGORA_PASSPHRASE", "correct horse battery")
+            .env("AGORA_STORE", &ms).env("AGORA_TOR", socks.to_string()).args(args).output().unwrap();
+        assert!(out.status.success(), "agora {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init"]);
+    let mpk = run(&["persona", "list"]).split_whitespace().nth(1).unwrap().to_string();
+    run(&["discovery-relay", &relay]);
+    let c = run(&["community", "create", "--name", "audited", "--about", "discoverable", "--relay", &relay]).trim().rsplit(' ').next().unwrap().to_string();
+    run(&["post", &c, "--title", "findable words", "--body", "x"]);
+    run(&["directory", "publish", "dir", &c]);
+    let entries = tmp.path().join("e.txt");
+    std::fs::write(&entries, format!("key {} spam\n", "11".repeat(32))).unwrap();
+    run(&["list", "publish", "spam", entries.to_str().unwrap()]);
+    let invite = run(&["invite", &c, "--list", &format!("{mpk}:spam"), "--directory", &format!("{mpk}:dir")]).lines().next().unwrap().to_string();
+
+    // The user: a brand-new browser install, no store, no terminal interaction.
+    let us = tmp.path().join("u.store");
+    let mut cmd = Command::new(bins.join("agora"));
+    cmd.env("LD_PRELOAD", &so).env("LEAKCHECK_LOG", &log).env_remove("AGORA_PASSPHRASE").env("AGORA_STORE", &us).env("AGORA_TOR", socks.to_string());
+    let (mut child, port, token) = spawn_ui(&mut cmd);
+    let lr = http(port, "GET", &format!("/login?t={token}"), &[], b"").await;
+    let cookie = lr.headers["set-cookie"].split(';').next().unwrap().to_string();
+    let ck = ("Cookie", cookie.as_str());
+    let start = http(port, "GET", "/start", &[ck], b"").await.text();
+    let csrf = between(&start, "name=csrf value=\"", "\"").unwrap().to_string();
+    let urlenc = ("Content-Type", "application/x-www-form-urlencoded");
+    let post = |path: &'static str, f: Vec<(&'static str, String)>| {
+        let mut v: Vec<(&str, &str)> = vec![("csrf", csrf.as_str())];
+        v.extend(f.iter().map(|(k, x)| (*k, x.as_str())));
+        let body = form(&v);
+        let ck = cookie.clone();
+        async move { http(port, "POST", path, &[("Cookie", ck.as_str()), urlenc], &body).await }
+    };
+    let res = post("/start/create", vec![("pass", "user passphrase".into()), ("invite", invite.clone())]).await;
+    assert!(res.text().contains("signed by a moderator"), "{}", res.text());
+    post("/settings", vec![("remote_search", "1".into()), ("persona_switch_secs", "0".into()), ("rules", String::new()), ("web_theme", "auto".into())]).await;
+    assert!(post("/search/remote", vec![("q", "discoverable".into())]).await.text().contains("audited"));
+    assert!(http(port, "GET", "/search?q=findable", &[ck], b"").await.text().contains("findable words"));
+    assert!(http(port, "GET", "/discover", &[ck], b"").await.text().contains("audited"), "directory from the invite");
+    post("/nostr/add", vec![("name", "n".into()), ("relays", relay.clone()), ("tags", "agora".into())]).await;
+    assert!(post("/recovery/kit", vec![]).await.text().contains("AGORA-KIT1."));
+    let inv = http(port, "GET", &format!("/c/{c}/invite"), &[ck], b"").await.text();
+    assert!(inv.contains("<svg") && inv.contains("agora://invite/"));
+    assert_eq!(post("/sync", vec![("back", "/".into())]).await.status, 303);
+    child.kill().ok(); child.wait().ok();
+
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let allowed = format!("inet 127.0.0.1 {}", socks.port());
+    let mut n = 0;
+    for l in lines.lines() {
+        assert!(!l.starts_with("dns "), "DNS resolution leaked: {l}");
+        if (l.starts_with("connect ") || l.starts_with("sendto ")) && !l.contains(" unix ") { assert!(l.ends_with(&allowed), "non-Tor destination: {l}"); n += 1; }
+    }
+    let users: std::collections::HashSet<String> = conns.lock().unwrap().iter().map(|c| c.user.clone()).collect();
+    assert!(users.len() >= 6, "separate Tor circuits for personas, reads, list/directory lookups and search ({} seen)", users.len());
+    eprintln!("discovery leak audit: {n} outbound connections, all to SOCKS; {} isolation tokens; 0 DNS lookups", users.len());
+}

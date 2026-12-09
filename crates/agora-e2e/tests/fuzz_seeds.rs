@@ -11,7 +11,7 @@ fn write_fuzz_seeds() {
     let k = Keys::generate();
     let c = EventId([3; 32]);
     let m = MediaRef { sha256: "ab".repeat(32), mime: "image/png".into(), size: 3, dim: Some((1, 2)), urls: vec!["http://x.onion/a".into()] };
-    let ch = Charter { name: "n".into(), about: "a".into(), rules: "r".into(), mods: vec![k.public()], threshold: 1, relays: vec!["ws://x.onion".into()], media: vec![] };
+    let ch = Charter { name: "n".into(), about: "a".into(), rules: "r".into(), mods: vec![k.public()], threshold: 1, relays: vec!["ws://x.onion".into()], media: vec![], lists: vec![] };
     let evs = vec![
         post(k.public(), 1, c, "title", "body", Some("https://e.org"), &[m]),
         comment(k.public(), 2, c, c, c, "hi"),
@@ -48,4 +48,26 @@ fn write_fuzz_seeds() {
     use base64::Engine as _;
     w("blossom_auth", "a0", base64::engine::general_purpose::STANDARD.encode(auth.to_json()).as_bytes());
     w("trust", "t0", &(0..=255u8).collect::<Vec<_>>());
+    // social: links, packs, lists, directories, search queries
+    use agora_proto::social::*;
+    let o = ObjRef { author: k.public(), d: "spam".into() };
+    let de = DirEntry { community: c, name: "Cats".into(), about: "cats".into(), relays: vec!["ws://x.onion".into()] };
+    let ll = label_list(k.public(), 1, "spam", "Spam", "a", &[LabelEntry { target: LabelTarget::Key(k.public()), label: Label::Spam, reason: "bot".into() }, LabelEntry { target: LabelTarget::Blob("ab".repeat(32)), label: Label::Illegal, reason: String::new() }]).sign(&k).unwrap();
+    let dir = directory(k.public(), 2, "pets", "Pets", "", std::slice::from_ref(&de)).sign(&k).unwrap();
+    let pack = starter_pack(k.public(), 3, &PackSpec { d: "inv".into(), title: "Join".into(), communities: vec![de], anchors: vec![k.public()], lists: vec![o.clone()], directories: vec![o], relays: vec!["ws://x.onion".into()], ..Default::default() }).sign(&k).unwrap();
+    w("social", "list", ll.to_json().as_bytes());
+    w("social", "dir", dir.to_json().as_bytes());
+    w("social", "pack", pack.to_json().as_bytes());
+    w("social", "invite", AgoraLink::Invite(Box::new(pack)).to_uri().as_bytes());
+    w("social", "clink", AgoraLink::Community { id: c, relays: vec!["ws://x.onion".into(), "wss://y.onion/a b".into()] }.to_uri().as_bytes());
+    w("social", "q", b"\"tokio\" OR NEAR(a b) col:x* ^y");
+    // recovery: a kit + code, shards, list entry text
+    use agora_client::recovery::*;
+    let seed = [7u8; 32];
+    for (i, s) in make_shards(&seed, 3, 2, 3).unwrap().iter().enumerate() { w("recovery", &format!("shard{i}"), s.as_bytes()); }
+    let shards = make_shards(&seed, 3, 2, 3).unwrap();
+    w("recovery", "shards", format!("{}\n{}", *shards[0], *shards[2]).as_bytes());
+    let (kit, code) = seal_kit(&KitPayload { v: 1, seed: agora_client::store::Secret(hex::encode(seed)), personas: vec![(0, "d".into())], communities: vec![], lists: vec![], directories: vec![], discovery_relays: vec![] });
+    w("recovery", "kit", format!("{kit}\n{}", *code).as_bytes());
+    w("recovery", "entries", format!("key {} spam bot\npost {} scam\nmedia {} illegal\n", k.public().to_hex(), c.to_hex(), "cd".repeat(32)).as_bytes());
 }
