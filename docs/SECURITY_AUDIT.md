@@ -90,4 +90,4 @@ Residual risks are documented in THREAT_MODEL.md.
 
 ## Signed release
 
-`scripts/release.sh` built and signed v0.1.1, and `agora-release verify` checks it against the key in RELEASES.md. It is published as a GitHub release with SHA256SUMS and SHA256SUMS.sig.
+`scripts/release.sh` built and signed v0.2.0: `agora`, `agora-desktop`, `agora-relay`, `agora-media-worker` and `agora-release`. It is published as a GitHub release with SHA256SUMS and SHA256SUMS.sig. The published files were downloaded again and `agora-release verify` accepted them against the key in RELEASES.md: signature valid, 5 artifacts verified. The full checks above were re-run on the exact released tree.
