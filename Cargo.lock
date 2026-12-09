@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agora-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "agora-core",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "agora-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-core",
  "agora-media",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "agora-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-proto",
  "proptest",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "agora-e2e"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "agora-core",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "agora-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "serde_json",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "agora-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "landlock",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "agora-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arti-client",
  "bytes",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "agora-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "k256",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "agora-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "agora-media",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "agora-release"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "agora-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-core",
  "agora-proto",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "agora-viewer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "agora-core",

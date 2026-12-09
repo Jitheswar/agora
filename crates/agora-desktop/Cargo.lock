@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "agora-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-core",
  "agora-media",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "agora-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-proto",
  "serde",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "agora-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agora-client",
  "agora-net",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agora-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "landlock",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "agora-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arti-client",
  "bytes",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agora-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "k256",
@@ -2006,7 +2006,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "724949bdda5310709ca2f97bf69c2b01e3362f44fef1fb47913445db4c1debb5"
 dependencies = [
  "derive-deftly-macros",
- "heck 0.4.1",
+ "heck 0.5.0",
 ]
 
 [[package]]
@@ -2015,15 +2015,15 @@ version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17933e749f2502cfcd1c27519292fbbea22e8fc64ce680e863f855e8cd8cce23"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "indexmap 2.14.2",
- "itertools 0.13.0",
+ "itertools 0.15.0",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "sha3",
- "strum 0.26.3",
- "syn 2.0.119",
+ "strum 0.27.2",
+ "syn 3.0.10",
  "unicode-ident",
  "void",
 ]
@@ -2187,7 +2187,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3808,7 +3808,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -5802,7 +5802,7 @@ dependencies = [
  "derive-deftly",
  "libc",
  "paste",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7034,7 +7034,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
  "bstr",
- "dirs 4.0.0",
+ "dirs 5.0.1",
  "os_str_bytes",
 ]
 
@@ -9875,7 +9875,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
