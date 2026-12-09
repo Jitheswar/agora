@@ -1,0 +1,1 @@
+xattr 0.2.3 from crates.io (MIT/Apache-2.0), patched in src/sys/mod.rs: on Linux/Android ENOATTR is ::libc::ENODATA (current libc removed the alias). Used via [patch.crates-io] in ../Cargo.toml. Drop it once GPUI moves to xattr >= 1.

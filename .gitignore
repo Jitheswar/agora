@@ -1,4 +1,5 @@
 /target
+/crates/agora-desktop/target
 **/fuzz/target
 **/fuzz/corpus
 **/fuzz/artifacts
