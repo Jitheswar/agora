@@ -10,6 +10,7 @@
 //! * message - client/relay wire messages with hard size limits
 //! * kinds   - event kinds used by Agora
 //! * model   - typed builders/parsers for communities, posts, votes, moderation
+//! * social  - label lists, directories, starter packs, invite links
 //!
 //! Every parser in this crate is fuzzed (see /fuzz) and must never panic.
 
@@ -21,6 +22,7 @@ pub mod kinds;
 pub mod message;
 pub mod model;
 pub mod pow;
+pub mod social;
 
 pub use event::{Event, EventError, Tag, UnsignedEvent};
 pub use filter::Filter;

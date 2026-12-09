@@ -6,9 +6,15 @@
 //! * rank       - Hot / Best / Top / Rising / New over trust-weighted tallies
 //! * rules      - a tiny, total, bounded feed-rule language
 //! * plugin     - WebAssembly ranking plugins with zero imports, fuel and memory caps
+//! * labels     - subscribable signed label lists, evaluated on the device
+//! * search     - BM25 full-text index over the local cache
+//! * recommend  - private, explainable community recommendations
 
 pub mod governance;
+pub mod labels;
 pub mod plugin;
 pub mod rank;
+pub mod recommend;
 pub mod rules;
+pub mod search;
 pub mod trust;

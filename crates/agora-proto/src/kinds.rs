@@ -24,10 +24,22 @@ pub const CHARTER_ENDORSE: u32 = 4562;
 pub const MOD_ACTION: u32 = 4563;
 /// Appeal against a moderator action, by the affected author.
 pub const APPEAL: u32 = 4564;
+/// Signed, subscribable label list (mute/labeler list). Replaceable per (author, d).
+pub const LABEL_LIST: u32 = 4565;
+/// Signed community directory. Replaceable per (author, d).
+pub const DIRECTORY: u32 = 4566;
+/// Signed starter pack / invite bundle. Replaceable per (author, d).
+pub const STARTER_PACK: u32 = 4567;
+/// NIP-01 short text note: read-only compatibility with public Nostr feeds (never published by Agora).
+pub const NOTE: u32 = 1;
 /// Blossom (BUD-01/02) HTTP authorization event. Never published to relays.
 pub const BLOSSOM_AUTH: u32 = 24242;
 
 /// Kinds an Agora relay stores by default.
 pub const STORED: &[u32] = &[
     DELETION, VOTE, POST, REPOST, COMMENT, REPORT, COMMUNITY_GENESIS, CHARTER_REVISION, CHARTER_ENDORSE, MOD_ACTION, APPEAL,
+    LABEL_LIST, DIRECTORY, STARTER_PACK,
 ];
+
+/// Replaceable kinds: only the latest event per (author, kind, d tag) counts.
+pub const REPLACEABLE: &[u32] = &[LABEL_LIST, DIRECTORY, STARTER_PACK];

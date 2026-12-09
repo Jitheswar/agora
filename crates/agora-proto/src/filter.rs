@@ -15,6 +15,37 @@ pub struct Filter {
     pub limit: Option<u32>,
     /// Single-letter tag queries, e.g. 'h' -> community ids.
     pub tags: BTreeMap<char, Vec<String>>,
+    /// NIP-50 full-text search (relays that support it). Bounded; see search_terms().
+    pub search: Option<String>,
+}
+
+/// Max bytes of a NIP-50 search string.
+pub const MAX_SEARCH_BYTES: usize = 256;
+/// Max distinct search terms honoured.
+pub const MAX_SEARCH_TERMS: usize = 8;
+
+/// Normalized search terms: lowercase alphanumeric words of 2..=64 chars, at most 8.
+pub fn search_terms(q: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in q.split(|c: char| !c.is_alphanumeric()) {
+        let w: String = w.chars().flat_map(char::to_lowercase).collect();
+        let n = w.chars().count();
+        if (2..=64).contains(&n) && !out.contains(&w) { out.push(w); }
+        if out.len() >= MAX_SEARCH_TERMS { break; }
+    }
+    out
+}
+
+/// Searchable text of an event: content plus human-readable tag values.
+pub fn searchable_text(ev: &Event) -> String {
+    let mut s = String::with_capacity(ev.content.len() + 64);
+    for t in &ev.tags {
+        if matches!(t[0].as_str(), "title" | "name" | "about" | "c" | "t") {
+            for v in t.iter().skip(1).take(3) { s.push_str(v); s.push(' '); }
+        }
+    }
+    s.push_str(&ev.content);
+    s
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -36,6 +67,7 @@ impl Filter {
     pub fn until(mut self, t: u64) -> Self { self.until = Some(t); self }
     pub fn limit(mut self, n: u32) -> Self { self.limit = Some(n); self }
     pub fn tag(mut self, c: char, v: impl IntoIterator<Item = String>) -> Self { self.tags.insert(c, v.into_iter().collect()); self }
+    pub fn search(mut self, q: &str) -> Self { self.search = Some(q.chars().take(MAX_SEARCH_BYTES / 4).collect()); self }
 
     pub fn from_value(v: &Value) -> Result<Self, FilterError> {
         let obj = v.as_object().ok_or(FilterError("not an object"))?;
@@ -48,6 +80,11 @@ impl Filter {
                 "since" => f.since = Some(val.as_u64().ok_or(FilterError("bad since"))?),
                 "until" => f.until = Some(val.as_u64().ok_or(FilterError("bad until"))?),
                 "limit" => f.limit = Some(val.as_u64().ok_or(FilterError("bad limit"))?.min(MAX_LIMIT as u64) as u32),
+                "search" => {
+                    let q = val.as_str().ok_or(FilterError("bad search"))?;
+                    if q.len() > MAX_SEARCH_BYTES { return Err(FilterError("search too long")); }
+                    f.search = Some(q.to_string());
+                }
                 k if k.len() == 2 && k.starts_with('#') => {
                     let c = k.chars().nth(1).ok_or(FilterError("bad tag key"))?;
                     if !c.is_ascii_alphabetic() { return Err(FilterError("bad tag key")); }
@@ -70,6 +107,7 @@ impl Filter {
         if let Some(v) = self.since { m.insert("since".into(), v.into()); }
         if let Some(v) = self.until { m.insert("until".into(), v.into()); }
         if let Some(v) = self.limit { m.insert("limit".into(), v.into()); }
+        if let Some(q) = &self.search { m.insert("search".into(), Value::String(q.clone())); }
         for (c, vals) in &self.tags { m.insert(format!("#{c}"), vals.iter().cloned().map(Value::String).collect()); }
         Value::Object(m)
     }
@@ -84,6 +122,15 @@ impl Filter {
             let mut buf = [0u8; 4];
             let name: &str = c.encode_utf8(&mut buf);
             if !ev.tags.iter().any(|t| t[0] == name && t.get(1).is_some_and(|v| vals.contains(v))) { return false; }
+        }
+        if let Some(q) = &self.search {
+            // A relay may rank however it likes, but every result must contain a
+            // query term, so a relay cannot inject unrelated events into results.
+            let terms = search_terms(q);
+            if !terms.is_empty() {
+                let text: String = searchable_text(ev).chars().flat_map(char::to_lowercase).collect();
+                if !terms.iter().any(|t| text.contains(t.as_str())) { return false; }
+            }
         }
         true
     }
@@ -100,5 +147,9 @@ mod tests {
         assert!(Filter::from_value(&serde_json::json!({"#hh": []})).is_err());
         assert!(Filter::from_value(&serde_json::json!({"kinds": [-1]})).is_err());
         assert!(Filter::from_value(&serde_json::json!({"x": 1})).is_err());
+        let s = Filter::new().kinds([11]).search("Rust privacy");
+        assert_eq!(Filter::from_value(&s.to_value()).unwrap(), s);
+        assert!(Filter::from_value(&serde_json::json!({"search": "x".repeat(300)})).is_err());
+        assert_eq!(search_terms("Hello, WORLD hello a"), vec!["hello".to_string(), "world".to_string()]);
     }
 }

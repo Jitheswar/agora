@@ -153,7 +153,7 @@ mod tests {
     use agora_proto::Keys;
 
     fn ch(mods: &[&Keys], threshold: u32) -> Charter {
-        Charter { name: "c".into(), about: String::new(), rules: String::new(), mods: mods.iter().map(|k| k.public()).collect(), threshold, relays: vec![], media: vec![] }
+        Charter { name: "c".into(), about: String::new(), rules: String::new(), mods: mods.iter().map(|k| k.public()).collect(), threshold, relays: vec![], media: vec![], lists: vec![] }
     }
 
     #[test]

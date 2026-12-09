@@ -39,7 +39,13 @@ pub struct Charter {
     pub relays: Vec<String>,
     /// Blossom media servers for the community.
     pub media: Vec<String>,
+    /// Label lists the community adopts (m-of-n, like any charter change).
+    /// Members' clients apply them inside this community unless they opt out.
+    pub lists: Vec<crate::social::ObjRef>,
 }
+
+/// Max label lists a charter can adopt.
+pub const MAX_CHARTER_LISTS: usize = 16;
 
 impl Charter {
     fn tags(&self) -> Vec<Tag> {
@@ -47,6 +53,7 @@ impl Charter {
         tags.extend(self.mods.iter().map(|m| t(&["p", &m.to_hex(), "moderator"])));
         tags.extend(self.relays.iter().map(|r| t(&["relay", r])));
         tags.extend(self.media.iter().map(|r| t(&["media", r])));
+        tags.extend(self.lists.iter().take(MAX_CHARTER_LISTS).map(|l| t(&["list", &l.author.to_hex(), &l.d])));
         tags
     }
     fn parse(ev: &Event) -> R<Self> {
@@ -71,6 +78,11 @@ impl Charter {
             threshold,
             relays: urls("relay"),
             media: urls("media"),
+            lists: ev.tags_named("list").filter_map(|tg| {
+                let author = PubKey::from_hex(tg.get(1)?)?;
+                let d = tg.get(2).filter(|d| crate::social::valid_d(d))?;
+                Some(crate::social::ObjRef { author, d: d.clone() })
+            }).take(MAX_CHARTER_LISTS).collect(),
         })
     }
 }
@@ -337,7 +349,8 @@ pub fn unix_now() -> u64 {
 
 /// Generic dispatch used by stores/rankers.
 #[derive(Clone, Debug)]
-pub enum Item { Post(Post), Comment(Comment), Vote(Vote), Repost(Repost), Report(Report), ModAction(ModAction), Appeal(Appeal), Genesis(Charter), Revision(Revision), Endorsement(Endorsement), Deletion(Vec<EventId>) }
+pub enum Item { Post(Post), Comment(Comment), Vote(Vote), Repost(Repost), Report(Report), ModAction(ModAction), Appeal(Appeal), Genesis(Charter), Revision(Revision), Endorsement(Endorsement), Deletion(Vec<EventId>),
+    LabelList(Box<crate::social::LabelList>), Directory(Box<crate::social::Directory>), StarterPack(Box<crate::social::StarterPack>) }
 
 pub fn parse_item(ev: &Event) -> R<Item> {
     Ok(match ev.kind {
@@ -352,6 +365,9 @@ pub fn parse_item(ev: &Event) -> R<Item> {
         CHARTER_REVISION => Item::Revision(parse_revision(ev)?),
         CHARTER_ENDORSE => Item::Endorsement(parse_endorsement(ev)?),
         DELETION => Item::Deletion(deletion_targets(ev)),
+        LABEL_LIST => Item::LabelList(Box::new(crate::social::parse_label_list(ev)?)),
+        DIRECTORY => Item::Directory(Box::new(crate::social::parse_directory(ev)?)),
+        STARTER_PACK => Item::StarterPack(Box::new(crate::social::parse_starter_pack(ev)?)),
         _ => return Err(ModelError("unsupported kind")),
     })
 }
@@ -362,7 +378,7 @@ mod tests {
     use crate::Keys;
 
     fn charter(mods: Vec<PubKey>) -> Charter {
-        Charter { name: "rust".into(), about: "a".into(), rules: "be nice".into(), mods, threshold: 1, relays: vec!["ws://abc.onion".into()], media: vec!["http://abc.onion".into()] }
+        Charter { name: "rust".into(), about: "a".into(), rules: "be nice".into(), mods, threshold: 1, relays: vec!["ws://abc.onion".into()], media: vec!["http://abc.onion".into()], lists: vec![] }
     }
 
     #[test]
