@@ -11,7 +11,7 @@ Agora is like Reddit: you join communities, post text, links, images, GIFs and v
 * ⚖️ **Moderation is fair and visible.** Every moderator action is public and signed. You can appeal. One pressured moderator can't take over a community, because other moderators can overrule them.
 * 🤖 **Bots don't win.** Ranking happens on *your* device. It gives more weight to established, trusted members and treats a swarm of coordinated bots as a single voice. Our attack simulations show spam floods, vote brigades and fake report campaigns all fail.
 
-> **Status:** early software. You use Agora in your web browser through a private page that runs on your own computer (`agora ui`), or from the terminal. There's no phone app yet.
+> **Status:** early software (v0.1.1). You use Agora in your web browser through a private page that runs on your own computer (`agora ui`), or from the terminal. Linux x86-64 binaries are signed and published; it also builds for ARM64 Linux, but hasn't been tested on phones yet, and there's no phone app.
 
 ---
 
@@ -27,13 +27,15 @@ Agora sends everything through Tor, so you need Tor running in the background:
 
 ### 2. Get Agora
 
-Download a release and verify it (see [RELEASES](docs/RELEASES.md)), or build it yourself with [Rust](https://rustup.rs):
+Download the [latest release](https://github.com/Jitheswar/agora/releases/latest) and check its signature (see [RELEASES](docs/RELEASES.md)), or build it yourself with [Rust](https://rustup.rs):
 
 ```sh
 git clone https://github.com/Jitheswar/agora && cd agora
 cargo build --release
-sudo cp target/release/agora /usr/local/bin/
+sudo cp target/release/agora target/release/agora-media-worker /usr/local/bin/
 ```
+
+`agora-media-worker` is the sandboxed helper that cleans images and videos; keep it next to `agora`.
 
 ### 3. Create your identity
 
@@ -124,6 +126,8 @@ Run `agora --help` or `agora <command> --help` at any time.
 ## Staying safe
 
 * **Use different personas for different parts of your life.** The app waits a little before switching personas so the timing doesn't link them. For high-risk personas, use a separate device.
+* **Turn on delayed sending if your activity times matter.** Each post, comment and vote then goes out after a random delay of up to a few minutes, so nobody can tell exactly when you were online.
+* **Videos keep their picture and sound.** Hidden data is removed, but what the video shows, and any voice in it, can still identify you. Use "Remove sound from videos" when the audio isn't needed.
 * **Your writing style can give you away.** Agora hides your network address and metadata, not the way you write.
 * **Don't post photos you've shared elsewhere.** Metadata is stripped, but a picture someone has already seen can still be recognized.
 * **Links are never opened automatically,** and tracking parameters are removed. Look at the domain before you open one: lookalike domains are shown in `xn--` form.
@@ -162,7 +166,8 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 * **[Threat model](docs/THREAT_MODEL.md):** what Agora defends against, what it doesn't, and residual risks
 * **[Security audit](docs/SECURITY_AUDIT.md):** fuzzing, leak audits, red-team results
 * **[Releases](docs/RELEASES.md):** signed binaries and how to verify them
-* **[Performance](docs/PERFORMANCE.md):** measured under phone-class CPU and memory limits
+* **[Performance](docs/PERFORMANCE.md):** measured under phone-class CPU and memory limits, plus the ARM64 cross-build
+* **[AGENTS.md](AGENTS.md):** the contributor guide: invariants, repository map, how to make common changes, and the checks every change must pass
 
 | crate | role |
 |---|---|
@@ -179,6 +184,7 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 
 ```sh
 cargo test --workspace                                        # all tests, including failover and leak audit
+cargo clippy --workspace --all-targets -- -D warnings          # must be clean
 # the real-Tor onion-service E2E runs as part of the suite whenever `tor` is installed (AGORA_SKIP_TOR=1 skips it)
 scripts/lowend-bench.sh                                       # low-end device benchmark (needs systemd user scopes)
 cargo run --release -p agora-sim -- 5                         # red-team report
