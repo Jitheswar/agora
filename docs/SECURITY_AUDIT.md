@@ -4,7 +4,7 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 
 ## Tests: `cargo test --workspace`
 
-112 passed, 0 failed, including the real-Tor onion-service failover test. That test runs by default when `tor` is installed; set AGORA_SKIP_TOR=1 to skip it offline. 3 tests are ignored: they are corpus and seed generators.
+139 passed, 0 failed, including the real-Tor onion-service failover test. That test runs by default when `tor` is installed; set AGORA_SKIP_TOR=1 to skip it offline. 3 tests are ignored: they are corpus and seed generators.
 
 | suite | proves |
 |---|---|
@@ -16,12 +16,17 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 | `agora-e2e/tests/leak_audit.rs` (UI) | A full `agora ui` session in Tor mode under the LD_PRELOAD shim. Result: **every outbound connection goes to the SOCKS port; 0 DNS lookups.** |
 | `agora-e2e/tests/privacy_modes.rs` | Delayed sending: nothing reaches the relay before the scheduled time, `created_at` equals the send time, delivery still happens, and delays are exponential and bounded. Audio removal: a real H.264 + AAC upload comes back from the relay with no audio stream and still decodes. |
 | `agora-e2e/tests/no_sockets.rs` | Static check: no crate outside `agora-net` opens outbound sockets, resolves names, or depends on an HTTP client. The one allowlisted line is the media sandbox's escape probe, which must be denied. |
+| `agora-e2e/tests/journey.rs` | **The cold-start product journey with the real binaries:** a fresh install sets up in the browser (no CLI) and opens a moderator-signed invite (verified against the charter). Then: follow a directory, local search, server search, join from search results; a shared filter list hides a spammer; post, comment, vote; a moderator removes spam and the public log shows it; make a recovery kit, **lose the device**, restore in the browser (same key, same communities, same subscriptions); **deploy a self-hosted node** with `agora-relay node init/up` (health, storage caps, hash-list drop-in imported); the moderator adds it to the charter and one sync copies the history; the original relay is killed and posting and reading **fail over** to the new node. |
+| `agora-e2e/tests/leak_audit.rs` (discovery) | Browser onboarding with no store, invite, directory and list lookups, server search, Nostr feed, recovery kit and invite QR, all under the LD_PRELOAD shim in Tor mode. Result: **SOCKS only, 0 DNS lookups, at least 6 distinct isolation tokens.** |
+| `agora-e2e/tests/app_api.rs` | The embedding API (`api::Session`, used by the desktop app) against a real relay: onboarding, invite, feed, post, vote, comment, search, recovery kit, restore on a new device. Also a **C program linked against `libagora_ffi`**, run under the leak shim: invite join and sync over SOCKS only, 0 DNS lookups. |
+| `agora-e2e/tests/no_sockets.rs` (desktop) | The GPUI app installs `BlockedHttpClient` and uses no URL-opening or remote-image API. |
+| `agora-relay/tests/discovery.rs` | Replaceable lists and directories (latest wins, even when an older version arrives later), FTS5 search including injection attempts, and the storage cap still admitting moderation when full. |
 | `agora-relay/tests/redteam_relay.rs` | Relay-side PoW, anti-backdating, rate limits, the duplicate throttle, and the query deadline. |
 | `agora-media` | Metadata removal (EXIF/GPS/XMP/ICC; MP4 boxes, timestamps, SEI, GPS/telemetry tracks, unreferenced mdat bytes; a real ffmpeg/x264 file still decodes after scrubbing), sandbox escape attempts killed by seccomp, Landlock enforcement, and hash-list matching. |
 
 ## Red team: `cargo run --release -p agora-sim -- 5`
 
-All scenarios pass on all 5 seeds. Summary in THREAT_MODEL.md. Baseline without an attack: Kendall τ ≈ 0.83 between Top ranking and true quality, 0 honest users wrongly clustered, ranking 10k votes in ≈ 80 ms.
+All scenarios pass on all 5 seeds (re-run after the product work: 0 failures). Summary in THREAT_MODEL.md. Baseline without an attack: Kendall τ ≈ 0.83 between Top ranking and true quality, 0 honest users wrongly clustered, ranking 10k votes in ≈ 80 ms.
 
 ## Fuzzing: `cargo +nightly fuzz`, libFuzzer + ASan
 
@@ -36,6 +41,8 @@ All scenarios pass on all 5 seeds. Summary in THREAT_MODEL.md. Baseline without 
 | links_theme | link sanitizer, theme parser, control stripping, endpoint parser | 2.3M |
 | trust | structure-aware vote graphs → trust and ranking (finite, bounded) | 0.26M |
 | blossom_auth | Authorization header parsing | 16.7M |
+| social | invite and community links (roundtrip), starter packs, label lists, directories, client search terms, the relay's FTS5 query builder (asserts every term stays a quoted string) | 1.29M (recorded 3-min run), after a clean 5-min run |
+| recovery | recovery codes, kits (KDF only when the code parses), Shamir shards and sets, list-entry text, the local BM25 index and query, interest profiles | 0.39M (recorded 3-min run), after a clean 5-min run |
 | media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite (codec, box and NAL allowlists, sample-table scrubber), check_clean, pHash | 13.8M |
 
 **0 crashes and 0 panics in product code.** One finding came from the harness itself. A too-naive assertion (`!url.contains("utm_")`) fired on a hostname that happened to contain "utm_". The harness now parses query keys; there was no product bug.
@@ -54,11 +61,13 @@ The first audit flagged three advisories:
 * RUSTSEC-2026-0620 (curve25519-dalek AVX-512, via ed25519-dalek 2);
 * RUSTSEC-2026-0459 (bundled SQLite CVE, via rusqlite 0.32).
 
-All three were fixed by upgrading to k256 0.14, ed25519-dalek 3 and rusqlite 0.43. Re-audit: **0 vulnerabilities**.
+All three were fixed by upgrading to k256 0.14, ed25519-dalek 3 and rusqlite 0.43. Re-audit: **0 vulnerabilities**. Re-run after the product work (new crates `agora-ffi`, the `qrcode` dependency): **0 vulnerabilities** (333 crates).
+
+The desktop app (`crates/agora-desktop`, its own lockfile, 766 crates): **0 vulnerabilities, 14 "unmaintained" warnings**, all inside GPUI's tree: async-std, instant, paste, pin-utils, proc-macro-error2, rustls-pemfile, rustybuzz, ttf-parser, zbus_names, zvariant, zvariant_derive. None has a fixed upgrade; they are build-time or local-rendering code, not in the network path.
 
 ## Static analysis
 
-`cargo clippy --workspace --all-targets -- -D warnings`: clean.
+`cargo clippy --workspace --all-targets -- -D warnings`: clean. `cd crates/agora-desktop && cargo clippy -- -D warnings`: clean.
 
 ## Side-channel review
 
@@ -72,6 +81,9 @@ All three were fixed by upgrading to k256 0.14, ed25519-dalek 3 and rusqlite 0.4
 | Plugin boundary | WASM without imports; fuel and memory caps | plugin tests, fuzz |
 | Media metadata | sandboxed re-encode; MP4 box zeroing; verification | media tests |
 | DNS / clearnet | remote DNS only, loopback-only dev transport | leak_audit.rs, no_sockets.rs |
+| Lurker profiling (lists, directories, search) | fresh isolation token per object/query, no persona, opt-in server search, local BM25 | leak_audit.rs (discovery), journey.rs |
+| Invite trust injection | anchors and hide-lists only from a verified current moderator | journey.rs, api tests |
+| Backup compromise | random-code kits, Shamir k-of-n, burners excluded | recovery tests, journey.rs |
 | Hostile relay | PoW demand capped at 24 bits; invalid events mark the relay as misbehaving | client tests |
 
 Residual risks are documented in THREAT_MODEL.md.

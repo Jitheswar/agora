@@ -9,9 +9,12 @@ Agora is like Reddit: you join communities, post text, links, images, GIFs and v
 * 🧹 **Your photos don't give you away.** Location, camera model and other hidden data are removed from images and videos before they leave your device.
 * 🛡️ **Nobody can switch it off.** Each community lives on several independent servers. If one is shut down, seized or censored, the app quietly switches to another, then restores the missing posts.
 * ⚖️ **Moderation is fair and visible.** Every moderator action is public and signed. You can appeal. One pressured moderator can't take over a community, because other moderators can overrule them.
+* 🚪 **Start in seconds.** Open the app, choose a passphrase, paste an invite (or a QR code) and you're reading. No sign-up, and no wait for Tor: you can read straight away while the private connection starts.
+* 🧭 **Find communities without a central index.** Signed invites, community directories anyone can publish, local search, optional private server search, and suggestions worked out on your own device.
+* 🔑 **Don't lose your identity.** A recovery kit plus a short code, or pieces split between friends or devices. No email, no phone, no cloud.
 * 🤖 **Bots don't win.** Ranking happens on *your* device. It gives more weight to established, trusted members and treats a swarm of coordinated bots as a single voice. Our attack simulations show spam floods, vote brigades and fake report campaigns all fail.
 
-> **Status:** early software (v0.1.1). You use Agora in your web browser through a private page that runs on your own computer (`agora ui`), or from the terminal. Linux x86-64 binaries are signed and published; it also builds for ARM64 Linux, but hasn't been tested on phones yet, and there's no phone app.
+> **Status:** early software (v0.1.x). Three ways to use it: a private page in your web browser (`agora ui`), a native desktop app (`agora-desktop`, see [DESKTOP](docs/DESKTOP.md)), or the terminal. A C library (`agora-ffi`, see [MOBILE](docs/MOBILE.md)) lets phone apps embed the same core, but there is no phone app yet. Linux x86-64 binaries are signed and published; ARM64 builds compile but haven't been run on phones.
 
 ---
 
@@ -37,46 +40,49 @@ sudo cp target/release/agora target/release/agora-media-worker /usr/local/bin/
 
 `agora-media-worker` is the sandboxed helper that cleans images and videos; keep it next to `agora`.
 
-### 3. Create your identity
+### 3. Open the app
 
 ```sh
-agora init
+agora ui --managed-tor
 ```
 
-Choose a strong passphrase. It encrypts everything Agora stores on your device, which is a single file called `agora.store`. **There is no "forgot password".** Nobody, including us, can recover it.
+This prints a link like `http://127.0.0.1:41234/login?t=…`. Open it in your browser. (`--managed-tor` starts a private Tor just for Agora. Leave it out if Tor is already running.)
 
-### 4. Open the app
+The first page asks for one thing: a **passphrase** that locks Agora on this device. A strong one is suggested for you. Paste an **invite link** if someone sent you one, and you're in: your anonymous identity is created on your device, and you can read immediately, even while the private connection is still starting. Anything you post meanwhile is sent once it's ready.
 
-```sh
-agora ui
-```
+Then, from the menu:
 
-This prints a link like `http://127.0.0.1:41234/login?t=…`. Open it in your browser. From there you can:
+* **Discover:** open invites (`agora://invite/…` links, QR codes or invite files), browse community directories, add servers, follow public Nostr hashtags (read-only).
+* **Search:** everything on your device, instantly and offline. Server search is optional and private.
+* **Communities:** read, post, comment and vote; text, links, images, GIFs and MP4 video. Each community has an **Invite people** button (link plus QR code).
+* **Recovery:** make a recovery kit, or split your identity into pieces for friends or other devices.
+* **Settings:** text-only mode, delayed sending, server search, themes, and more.
 
-* **Join a community:** paste the community id and server address someone shared with you.
-* **Start your own community:** you become its first moderator.
-* **Read, post, comment and vote.** You can post text, links, images, GIFs and MP4 video.
-* **Switch personas** from the menu at the top.
-* **Save posts** privately, **report** spam, read the public **mod log**, and **appeal** removals.
+Prefer a native window? Run `agora-desktop` ([DESKTOP](docs/DESKTOP.md)). It has the same features and the same privacy.
 
 ![Feed](docs/img/feed.png)
 
-How the page stays private:
+How the browser page stays private:
 
 * It only works on your computer. It needs the one-time link, and other websites can't talk to it.
 * It runs no JavaScript.
 * Your browser never connects anywhere else. Images and videos are fetched through Tor by Agora itself.
 * Links in posts are shown as text, never opened automatically.
 
-Press **Ctrl-C** in the terminal to stop it.
+Press **Ctrl-C** in the terminal to stop it. There is **no "forgot password"** for the passphrase: it encrypts everything Agora stores on this device, a single file called `agora.store`. Your *identity* can still be recovered with a recovery kit (see below).
 
 <img src="docs/img/post-mobile.png" alt="A post on a narrow screen" width="300">
 
+### 4. Make a recovery kit
+
+**Recovery** → **Make a recovery kit**. Write the short **code** on paper and save the **kit** (a file, a printout, or a photo of its QR code) somewhere else. With both, you can restore your identity on a new device: on the welcome page, open "Restore my identity". Or choose **Split into pieces**: any 3 of 5 pieces given to friends or your other devices bring it back, and fewer reveal nothing.
+
 ### 5. Or use the terminal
 
-Every feature also works as a command. Someone shares a community with you as an **id** and a **server address**:
+Every feature also works as a command. Set up with `agora init`, then open an invite, or join with an **id** and a **server address**:
 
 ```sh
+agora open "agora://invite/…"                         # or: agora open --file invite.json
 agora community join --relay ws://exampleonionaddress.onion <community-id>
 agora sync
 agora feed <community-id>            # what's hot right now
@@ -117,6 +123,22 @@ Shortened ids work wherever they're unambiguous, so you don't have to type the f
 | re-rank my feed with a plugin | Settings → Ranking plugins → upload a `.wasm` file (sandboxed: no network, files or keys) |
 | hide or boost things in my feed | write rules in a text file (e.g. `hide if title contains "spoiler"`), then `agora settings rules myrules.txt` |
 | check whether the servers are reachable | `agora community health <community-id>` |
+| invite people | **Invite people** on the community page, or `agora invite <community-id>` (add `--file invite.json` for a file that includes recent posts) |
+| open an invite or link | Discover → paste it, or `agora open <link>` |
+| find communities | Discover (directories, suggestions), Search, or `agora discover` / `agora search "words" [--remote]` |
+| follow a community directory | Discover → Follow a directory, or `agora directory follow <author-key> <name>` |
+| publish my own directory | Discover → Publish your own directory, or `agora directory publish <name> <community-id>…` |
+| use shared spam/abuse filter lists | Filter lists (`/lists`), or `agora list follow <author-key> <name> [--hide]` |
+| publish a filter list | Filter lists → Publish, or `agora list publish <name> entries.txt` (lines like `key <hex> spam bot accounts`) |
+| mute someone (privately) | **mute author** on a post, or `agora mute <key>` |
+| use a separate identity in one community | community page → **Use a separate identity here** (or **burner**), or `agora persona bind <community> --index N` |
+| make a throwaway persona | Settings → Burner, or `agora persona new name --burner` (never in backups) |
+| back up my identity | Recovery, or `agora recovery kit kit.txt` / `agora recovery shards -k 3 -n 5` |
+| restore my identity | welcome page → Restore, or `agora recovery restore-kit kit.txt` / `agora recovery restore-shards piece1 piece2 …` |
+| text only (no images or video at all) | Settings → Text-only mode, or `agora settings text-only on` |
+| search servers too | Settings → Allow searching servers, or `agora settings remote-search on` (off by default) |
+| read public Nostr hashtags | Discover → Public Nostr feeds, or `agora nostr add --relay wss://… tag` (read-only, text only) |
+| add a discovery server | Discover → Discovery servers, or `agora discovery-relay ws://….onion` |
 | erase everything right now | `agora panic-wipe` |
 
 Run `agora --help` or `agora <command> --help` at any time.
@@ -132,6 +154,9 @@ Run `agora --help` or `agora <command> --help` at any time.
 * **Don't post photos you've shared elsewhere.** Metadata is stripped, but a picture someone has already seen can still be recognized.
 * **Links are never opened automatically,** and tracking parameters are removed. Look at the domain before you open one: lookalike domains are shown in `xn--` form.
 * **Long post?** Use `--body -` and paste or pipe the text, so it doesn't end up in your shell history.
+* **Make a recovery kit, and keep the code apart from the kit.** Anyone holding both (or enough recovery pieces) *is* you.
+* **Use a burner for anything you never want linked to you.** Burners are never in recovery kits, so a stolen backup can't reveal them; lose the device and they are gone.
+* **Server search is off by default.** When you turn it on, servers see the words you search for (never who you are). Search on your device covers everything you've already synced.
 * Use full-disk encryption on your device. `panic-wipe` does its best, but SSDs can keep old copies of data.
 
 ## Common questions
@@ -149,7 +174,13 @@ They see posts that are sent to them, since posts are public. They never see you
 Your device does a small "proof of work" for each post. It's almost free for one person and very expensive for a spammer posting thousands of times. New identities do a bit more work for their first day.
 
 **Is there an app for my phone?**
-Not yet. Today you run `agora ui` on a computer and use it in your browser; the page also adapts to narrow screens. The client library (`agora-client`) is built so a native mobile app can be added on top of it.
+Not yet. On a computer you can use the browser page (`agora ui`, which also adapts to narrow screens) or the native desktop app. A C library (`agora-ffi`) already exposes the whole client for Android and iOS apps; see [MOBILE](docs/MOBILE.md).
+
+**What if I lose my device?**
+With a recovery kit and its code (or enough recovery pieces), open Agora on a new device, choose **Restore my identity**, and you're back: same identity, same communities, same filter lists. Without one, the identity can't be recovered. Nobody holds a copy, which is the point.
+
+**How do I find communities if there's no central list?**
+Through invites from people you know, directories that anyone can publish and you choose to follow, links in posts, search, and suggestions computed on your device from what you already read. Nothing about what you browse is sent to a server.
 
 **Is the browser page safe to use in my normal browser?**
 Yes. The page tells your browser to load nothing except itself: no scripts, no outside images, no fonts, no trackers. Everything that goes on the network is done by Agora over Tor. Links in posts are only shown as text. Paste them into Tor Browser if you want to visit them.
@@ -158,7 +189,13 @@ Yes. The page tells your browser to load nothing except itself: no scripts, no o
 
 ## For server operators
 
-Running a relay helps keep communities alive. One binary serves posts and media, runs as a Tor onion service, and comes with rate limits, spam defenses and illegal-content hash screening. See **[docs/OPERATING.md](docs/OPERATING.md)**.
+Running a node helps keep communities alive. One command sets up a relay, media mirror, hash-list screening and a Tor onion service, with storage and bandwidth caps and a health check:
+
+```sh
+agora-relay node up --dir ~/agora-node
+```
+
+It prints your node's `.onion` addresses; a community's moderators add them to the charter, and the next sync copies the community over. See **[docs/OPERATING.md](docs/OPERATING.md)** (and `deploy/agora-node.service` for systemd).
 
 ## For developers and security reviewers
 
@@ -167,6 +204,7 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 * **[Security audit](docs/SECURITY_AUDIT.md):** fuzzing, leak audits, red-team results
 * **[Releases](docs/RELEASES.md):** signed binaries and how to verify them
 * **[Performance](docs/PERFORMANCE.md):** measured under phone-class CPU and memory limits, plus the ARM64 cross-build
+* **[Desktop](docs/DESKTOP.md)** and **[Mobile / C ABI](docs/MOBILE.md):** building the native app and embedding the client
 * **[AGENTS.md](AGENTS.md):** the contributor guide: invariants, repository map, how to make common changes, and the checks every change must pass
 
 | crate | role |
@@ -178,6 +216,8 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 | `agora-net` | swappable transport: Tor SOCKS5, loopback dev transport |
 | `agora-client` | encrypted store, personas, relay pool with failover and repair |
 | `agora-cli` | the `agora` command and the local browser UI (`agora ui`) |
+| `agora-ffi` | C ABI (JSON in/out) for embedding the client in Android, iOS or other languages |
+| `agora-desktop` | native GPUI desktop app (built separately: `cd crates/agora-desktop && cargo build --release`) |
 | `agora-release` | Ed25519 release signing |
 | `agora-sim` | red-team simulator |
 | `agora-e2e` | end-to-end, Tor, and network-leak tests |
@@ -188,6 +228,8 @@ cargo clippy --workspace --all-targets -- -D warnings          # must be clean
 # the real-Tor onion-service E2E runs as part of the suite whenever `tor` is installed (AGORA_SKIP_TOR=1 skips it)
 scripts/lowend-bench.sh                                       # low-end device benchmark (needs systemd user scopes)
 cargo run --release -p agora-sim -- 5                         # red-team report
+cargo test -p agora-e2e --test journey                        # the cold-start journey: invite → search → post → lose device → recover → self-host → failover
+(cd crates/agora-desktop && cargo build --release)            # the native desktop app
 ```
 
 **Try it locally without Tor** (development only; `--dev-loopback` refuses anything except this machine):

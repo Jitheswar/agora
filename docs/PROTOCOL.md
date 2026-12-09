@@ -55,3 +55,64 @@ The **community id** is the genesis event id. It is self-certifying: whoever kno
 ## Client-side ranking
 
 Each client ranks locally from votes it has fetched (see THREAT_MODEL.md, "Anti-manipulation"). The algorithm is part of the client, not the protocol: different clients may rank differently, and no server can influence ranking beyond withholding events.
+
+## Discovery and composable safety (v2 additions)
+
+Three signed, **replaceable** kinds. For each `(author, kind, d)` only the newest `created_at`
+counts (ties: lowest id). Relays hide superseded versions; clients apply the same rule
+themselves and never trust a relay's choice.
+
+| kind | name | tags | content |
+|---|---|---|---|
+| 4565 | label list | `["d", name]`, `["title", t]`, then per entry `["p", pubkey, label, reason]`, `["e", event_id, label, reason]` or `["x", sha256, label, reason]` (≤ 240 entries) | about |
+| 4566 | directory | `["d", name]`, `["title", t]`, then per community `["c", community_id, name, about, relay...]` (≤ 240, ≤ 8 ws/wss relays each) | about |
+| 4567 | starter pack | `["d", name]`, `["title", t]`, `["c", ...]` communities, `["p", pubkey, "anchor"]` trust anchors, `["list", author, d]`, `["dir", author, d]`, `["relay", url]`, `["media", url]` (≤ 32 of each) | about |
+
+Labels: `spam`, `nsfw`, `illegal`, `harassment`, `impersonation`, `scam`; anything else reads as `other`.
+Text fields are clipped (300 chars; about 2000) and control characters are dropped.
+
+**Charters** may adopt label lists with `["list", author, d]` tags (≤ 16). Members apply those
+lists in the community with action *hide*, unless they opt out on their device.
+
+**Applying lists (client).** A subscription is `(list, action = warn | hide, labels?, scope = community?)`.
+Matches are on the author key, the event id or a media hash. *Hide* wins over *warn*. A user's own
+content and votes are never hidden from them. Votes from muted or list-hidden keys don't count in the
+viewer's ranking. Mutes are local and never published.
+
+**Starter-pack trust.** Anchors and *hide*-scoped lists from a pack take effect only if the pack's
+signer is a **current moderator** in the charter chain the client verified itself after syncing. A
+pack from anyone else can add the community, directories and relays, and its lists only as *warn*.
+
+### Links and invites
+
+* `agora://c/<community-id>?r=<pct-encoded relay>&r=...`: a plain community link (≤ 8 relays).
+* `agora://invite/<base64url(starter-pack event JSON)>`: a self-contained invite (≤ 8 KiB),
+  signature-verified on parse. Shareable as text or QR code.
+* Invite file: `{"agora_invite":1,"pack":<event>,"events":[<event>...]}`. A snapshot of the community
+  (≤ 5000 signed events) so a recipient can read it at once, before Tor is up. Each event is
+  verified and must belong to a community in the pack.
+
+### Search (NIP-50)
+
+Filters may carry `"search": "<words>"` (≤ 256 bytes, ≤ 8 terms). Relays index posts, community
+genesis, directories and starter packs (SQLite FTS5, `unicode61`, diacritics removed). Each term
+becomes a quoted FTS string and terms are OR-ed, so query syntax can't be injected. Clients verify
+every result and re-check `filter.matches` locally. Clients send searches only when the user has
+enabled server search, over a fresh Tor circuit, signed by no persona.
+
+### Public Nostr feeds (read-only)
+
+Clients may follow hashtags (`#t`) of kind-1 notes on public Nostr relays, over Tor with a dedicated
+isolation token. Notes are verified, rendered as plain text, and never replied to or re-published.
+
+### Recovery formats (client-local, documented for interoperability)
+
+* **Kit:** `AGORA-KIT1.<b64url(salt16 ‖ nonce24 ‖ ciphertext)>`. Key = Argon2id (m = 19 MiB, t = 2, p = 1)
+  over a random 128-bit recovery code. The code is shown as Crockford base32 groups with a checksum,
+  so typos are caught before decryption. Cipher: XChaCha20-Poly1305, AAD `AGORA-KIT1.`. The plaintext
+  is a JSON payload: seed, non-burner persona indices and labels, communities with relays, list and
+  directory subscriptions, discovery relays.
+* **Shard:** `AGORA-SHARD1.<k>.<x>.<set id hex8>.<b64url y>.<check 4hex>`. Shamir over GF(2^8)
+  (AES polynomial, constant-time arithmetic). The secret is `seed32 ‖ max_persona_index u32be ‖ tag4`,
+  and the tag rejects mixed or damaged shards.
+* **Burner personas** use independent random keys and are never part of a kit or a shard.

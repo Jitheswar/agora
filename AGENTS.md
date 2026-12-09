@@ -15,7 +15,7 @@ The product promises in README.md, and the threat model in docs/THREAT_MODEL.md,
 ## 2. Invariants (never break these)
 
 1. **No clearnet in privacy mode.** All network I/O goes through \`agora_net::Transport\`. Production uses \`TorSocks\`. \`Loopback\` (\`--dev-loopback\`, \`Network::LoopbackDev\`) refuses anything except this machine and is for development and tests only. Never open a socket directly in client code: \`agora-e2e/tests/no_sockets.rs\` statically scans for socket APIs and \`leak_audit.rs\` runs the real binaries under an LD_PRELOAD shim (\`tools/leakcheck/leakcheck.c\`) that records every connect. The only exception is marked \`// leak-check: allow\` (the media worker's sandbox-escape probe, which must be denied). Do not add new exceptions.
-2. **Per-persona isolation.** Each persona has its own keys and its own Tor isolation token (\`iso\`), and every request made for a persona (publish, sync, media, repair) must use that persona's token. Nothing may link personas: no shared media fetches, no shared timing, no shared identifiers in events.
+2. **Per-persona isolation.** Each persona has its own keys and its own Tor isolation token (\`iso\`), and every request made for a persona (publish, sync, media, repair) must use that persona's token. Nothing may link personas: no shared media fetches, no shared timing, no shared identifiers in events. Lookups that could profile a lurker (label lists, directories, server search, Nostr feeds) use a fresh or dedicated token, never a persona's, and are never signed. Burner personas are never derived from the seed and never enter a recovery kit or shard.
 3. **No PII anywhere.** No email, phone, names, device ids, locale, or precise clocks in events. \`created_at\` is blurred (\`timestamp_fuzz_secs\`) or set to the delayed-send time.
 4. **Media is untrusted and is only parsed in the sandbox.** Decoding, sanitizing and hashing happen in \`agora-media-worker\` (seccomp + Landlock + rlimits, see \`crates/agora-media/src/lockdown.rs\`), called through \`agora_media::sandboxed\`. Never call a decoder in the client or relay process. Sanitizers are allowlists: anything unknown is removed or the file is rejected, and every output is re-checked with \`check_clean\`.
 5. **Everything at rest is encrypted.** The store (\`agora-client/src/store.rs\`, format "AGORA-STORE-2": Argon2id + XChaCha20-Poly1305 STREAM, 64 KiB chunks) is the only thing written to disk. Do not write caches, logs, temp files or media to disk unencrypted. Secrets use \`zeroize\`.
@@ -30,19 +30,22 @@ The product promises in README.md, and the threat model in docs/THREAT_MODEL.md,
 
 | path | what it is |
 |---|---|
-| \`crates/agora-proto\` | Nostr event model (NIP-01), BIP-340 Schnorr keys (k256), NIP-13 PoW, filters, wire messages, event kinds (\`kinds.rs\`), the community data model (\`model.rs\`) |
-| \`crates/agora-core\` | Pure logic, no I/O: governance (charters, m-of-n, mod-state evaluation, fork view), trust (personalized PageRank, age ramp, cluster dampening, report caps), ranking (Hot/Best/Top/Rising/New), feed-rule DSL, WASM plugin host |
+| \`crates/agora-proto\` | Nostr event model (NIP-01), BIP-340 Schnorr keys (k256), NIP-13 PoW, filters (+ NIP-50 \`search\`), wire messages, event kinds (\`kinds.rs\`), the community data model (\`model.rs\`), signed discovery objects (\`social.rs\`: label lists 4565, directories 4566, starter packs 4567, \`agora://\` links) |
+| \`crates/agora-core\` | Pure logic, no I/O: governance (charters, m-of-n, mod-state evaluation, fork view, charter-adopted lists), trust (personalized PageRank, age ramp, cluster dampening, report caps), ranking (Hot/Best/Top/Rising/New), feed-rule DSL, WASM plugin host, label-list evaluation (\`labels.rs\`), BM25 local search (\`search.rs\`), on-device recommendations (\`recommend.rs\`) |
 | \`crates/agora-media\` | Image and MP4 sanitizing (allowlists), perceptual hash, sandboxed worker binary \`agora-media-worker\`, sandbox lockdown |
-| \`crates/agora-net\` | The swappable transport: \`Transport\` trait, \`TorSocks\`, \`Loopback\`; WebSocket and HTTP clients over any transport |
-| \`crates/agora-relay\` | Relay + Blossom media server: SQLite storage, policy (PoW, kinds, sizes), rate limits, operator admin, hash-list screening |
-| \`crates/agora-client\` | The client library: \`Agora\` (\`app.rs\`), encrypted store, keystore and personas, relay pool with failover/repair, media fetch/upload, link sanitizer, themes |
-| \`crates/agora-cli\` | The \`agora\` binary (\`main.rs\`, clap) and the browser UI (\`web.rs\`, axum, \`agora ui\`) |
+| \`crates/agora-net\` | The swappable transport: \`Transport\` trait, \`TorSocks\`, \`Loopback\`; WebSocket and HTTP clients over any transport; \`tor.rs\` managed Tor launcher (bootstrap progress) |
+| \`crates/agora-relay\` | Relay + Blossom media server: SQLite storage (+ FTS5 NIP-50 search, replaceable kinds), policy (PoW, kinds, sizes, storage caps), rate limits, operator admin, hash-list screening (\`screening.rs\`: \`hashlist_dir\`, \`screen_command\` hook), \`/health\`, the one-command node (\`node.rs\`: \`agora-relay node up/init/status\` with a managed Tor onion service) |
+| \`crates/agora-client\` | The client library: \`Agora\` (\`app.rs\`; product features in \`app/discovery.rs\`: offline mode, burner and per-community personas, label lists and mutes, directories, invites and starter packs, local and remote search, recommendations, Nostr feeds), \`recovery.rs\` (kits, Shamir shards), \`qr.rs\`, \`api.rs\` (JSON \`Session\` for apps), encrypted store, keystore and personas, relay pool with failover/repair, media fetch/upload, link sanitizer, themes |
+| \`crates/agora-cli\` | The \`agora\` binary (\`main.rs\`, clap) and the browser UI (\`web.rs\`, axum, \`agora ui\`; onboarding, discovery, search, lists, recovery routes in \`web/product.rs\`) |
+| \`crates/agora-ffi\` | C ABI (\`include/agora.h\`): \`agora_session_new\` / \`agora_call\` / \`agora_string_free\` / \`agora_session_free\` over \`agora_client::api::Session\` (JSON ops; see docs/MOBILE.md) |
+| \`crates/agora-desktop\` | Native GPUI desktop client. **Not in the workspace** (own \`[workspace]\` and lockfile, edition 2024, vendored \`xattr\` patch). Uses \`api::Session\` and \`BlockedHttpClient\`, and no URI/URL APIs (docs/DESKTOP.md) |
+| \`deploy/\` | \`agora-node.service\`: hardened systemd unit for \`agora-relay node up\` |
 | \`crates/agora-release\` | Ed25519 signing and verification of release artifacts |
 | \`crates/agora-sim\` | Red-team simulator (spam bursts, astroturf rings, sleepers, burying, framing, report floods) |
 | \`crates/agora-e2e\` | End-to-end tests against real relay processes, real Tor, leak audits, and \`lowend-bench\` |
-| \`fuzz/\` | cargo-fuzz targets for protocol, rules, plugins, links/themes, trust, Blossom auth |
+| \`fuzz/\` | cargo-fuzz targets for protocol, rules, plugins, links/themes, trust, Blossom auth, social (invites, lists, directories, search), recovery |
 | \`crates/agora-media/fuzz/\` | cargo-fuzz targets for media (image sanitize, MP4, check_clean, pHash) |
-| \`docs/\` | PROTOCOL, THREAT_MODEL, SECURITY_AUDIT, OPERATING, RELEASES, PERFORMANCE |
+| \`docs/\` | PROTOCOL, THREAT_MODEL, SECURITY_AUDIT, OPERATING, RELEASES, PERFORMANCE, DESKTOP, MOBILE |
 | \`scripts/\` | \`release.sh\` (build + sign \`dist/\`), \`lowend-bench.sh\` (phone-class benchmark) |
 | \`tools/leakcheck/\` | LD_PRELOAD connect() recorder used by the leak audit |
 
@@ -64,6 +67,14 @@ cargo +nightly fuzz run event_json -- -max_total_time=60            # root targe
 (cd crates/agora-media && cargo +nightly fuzz run fuzz_mp4 -- -max_total_time=60)
 cargo test -p agora-e2e --test fuzz_seeds -- --ignored              # regenerate seed corpora
 
+cargo test -p agora-e2e --test journey         # cold-start product journey
+cargo +nightly fuzz run social -- -max_total_time=60     # links, packs, lists, directories, FTS query builder
+cargo +nightly fuzz run recovery -- -max_total_time=60   # kits, codes, shards, list entries, local search
+
+(cd crates/agora-desktop && cargo build --release && cargo clippy -- -D warnings && cargo audit)   # desktop app (own lockfile)
+cargo build --release -p agora-ffi             # libagora_ffi.{so,a}; header in crates/agora-ffi/include/agora.h
+agora-relay node up --dir /tmp/node --no-tor   # local community node (drop --no-tor for the onion service)
+
 scripts/lowend-bench.sh                        # 1 CPU, 25% quota, 256 MiB, no swap
 scripts/release.sh ~/.agora-release.key        # build + sign dist/ (maintainer only)
 \`\`\`
@@ -80,6 +91,7 @@ The full suite takes about two minutes (the 3 ignored tests are seed generators)
 | \`AGORA_PASSPHRASE\` | passphrase for non-interactive use (tests, scripts) |
 | \`AGORA_TOR\` | Tor SOCKS address (default 127.0.0.1:9050) |
 | \`AGORA_SKIP_TOR\` | skip the real-Tor E2E test |
+| \`AGORA_RECOVERY_CODE\` | recovery code for \`agora recovery restore-kit\` (non-interactive) |
 
 ## 5. Test map: where things are proven
 
@@ -87,13 +99,16 @@ The full suite takes about two minutes (the 3 ignored tests are seed generators)
 |---|---|
 | \`agora-e2e/tests/failover.rs\` | Several relays, full user and moderation flows, a relay killed mid-flight (deterministically, at the 3rd publish), seamless failover, repair of the restarted relay |
 | \`agora-e2e/tests/tor.rs\` | The same over real Tor onion services |
-| \`agora-e2e/tests/leak_audit.rs\` | CLI and UI binaries make no connection except to the Tor proxy (LD_PRELOAD shim) |
-| \`agora-e2e/tests/no_sockets.rs\` | No direct socket APIs in client code (static scan) |
+| \`agora-e2e/tests/journey.rs\` | The cold-start product journey: browser onboarding with a moderator-verified invite, directory, local and server search, join from results, a filter list hides a spammer, post/comment/vote, moderation, recovery kit, device loss and restore, \`agora-relay node init/up\` (health, caps, hash-list drop-in), the charter adds the node, the original relay is killed, failover |
+| \`agora-e2e/tests/app_api.rs\` | \`api::Session\` (the desktop app's API) against a real relay; a C program on \`libagora_ffi\` under the leak shim |
+| \`agora-relay/tests/discovery.rs\` | Replaceable kinds, FTS5 search and injection, storage cap still admits governance when full |
+| \`agora-e2e/tests/leak_audit.rs\` | CLI and UI binaries make no connection except to the Tor proxy (LD_PRELOAD shim), including browser onboarding and every discovery flow (at least 6 isolation tokens) |
+| \`agora-e2e/tests/no_sockets.rs\` | No direct socket APIs in client code (static scan); the desktop app installs \`BlockedHttpClient\` and uses no URL/URI-loading API |
 | \`agora-e2e/tests/web_ui.rs\` | Browser UI flows and hardening (CSRF, Host, Origin, CSP, token login), media fallback by hash, themes and plugins |
 | \`agora-e2e/tests/privacy_modes.rs\` | Delayed sending (no early delivery, \`created_at\` = send time) and audio stripping on a real H.264 + AAC upload |
 | \`agora-media/tests/*\` | Metadata removal per format, MP4 allowlists with real ffmpeg x264/x265 files, sandbox escape attempts killed, hash-list matching |
-| \`agora-client\` unit tests | Store format (truncation, reordering, tampering, v1 upgrade), personas, links, themes |
-| \`agora-core\` unit tests | Governance, trust, ranking, rules, plugin limits |
+| \`agora-client\` unit tests | Store format (truncation, reordering, tampering, v1 upgrade), personas, links, themes, recovery kits and shards, QR, API |
+| \`agora-core\` unit tests | Governance, trust, ranking, rules, plugin limits, label lists, search, recommendations |
 | \`agora-sim\` | Attacks fail and honest users aren't framed, across seeds |
 
 When you add a feature, add the test that proves the promise, at the level where the promise is made: a privacy claim gets an E2E or leak test, not only a unit test.
@@ -114,6 +129,10 @@ When you add a feature, add the test that proves the promise, at the level where
 
 **Trust, ranking, anti-abuse.** Change \`agora-core\`, then run \`agora-sim\` across several seeds. A defense that lets attackers suppress honest users (framing, report floods, false clustering) is a regression, even if it stops the attack.
 
+**Discovery objects and invites.** New fields go in \`agora-proto/src/social.rs\` (bounded, clipped, never panic). Extend the \`social\` fuzz target and the seeds in \`fuzz_seeds.rs\`. Keep the rule that trust from a starter pack needs a *verified current moderator* signature (\`accept_pack\` in \`app/discovery.rs\`).
+
+**App API ops.** Add the op to \`agora-client/src/api.rs\` (JSON in and out, errors as strings), document it in docs/MOBILE.md, use it from \`agora-desktop\` if it has UI, and extend \`app_api.rs\` if it touches the network.
+
 **Networking.** New transports implement \`agora_net::Transport\`. Nothing above \`agora-net\` may know which transport is in use, except for the persona isolation token.
 
 ## 7. Conventions
@@ -128,7 +147,10 @@ When you add a feature, add the test that proves the promise, at the level where
 ## 8. Known gaps and open work
 
 * **No run on real phones or ARM yet.** Low-end numbers come from a throttled x86 cgroup (docs/PERFORMANCE.md). ARM64 builds compile but haven't been executed; Termux is untested.
-* **No native mobile app.** \`agora-client\` is designed to be embedded; today's UI is \`agora ui\` in a browser.
+* **No phone app UI.** \`agora-ffi\` exposes everything over a C ABI (docs/MOBILE.md), but no Android/iOS front-end exists and the library hasn't run on a phone.
+* **Desktop app (GPUI):** text-first; media attachments aren't displayed (it points to \`agora ui\`); no automated click-through test (the core it calls is covered by \`app_api.rs\`; launch was checked by hand under the leak shim). It is built outside the workspace, so \`cargo test --workspace\` doesn't build it. Its dependency tree has 14 "unmaintained" advisories (0 vulnerabilities).
+* **Managed Tor state** (\`<store>.tor/\`) is not inside the encrypted store (THREAT_MODEL "Onboarding and the managed Tor").
+* **Server search** shows the search words to relays (opt-in; never who searched).
 * **Media content isn't re-encoded for video.** All metadata channels are removed or zeroed; pixels and (unless removed) audio are kept. Images are re-encoded. AAC-internal fill/data elements aren't parsed; "Remove sound" drops the audio entirely.
 * **Timing correlation** is reduced (persona-switch delay, delayed sending, jitter) but not eliminated against an observer of both the user's uplink and the relay. No cover traffic.
 * Writing style (stylometry) is out of scope.

@@ -173,6 +173,51 @@ Known residual risks:
 * A matching upload is refused and its hash blocked.
 * Residual: pHash can be evaded by heavy transforms and can produce false positives. Operators should review matches.
 
+### Onboarding and the managed Tor
+
+* **No blank spinner.** `agora ui --managed-tor` and the desktop app can start their own `tor` (`ClientOnly`, loopback SOCKS with `IsolateSOCKSAuth`, tied to the app with `__OwningControllerProcess`). Until it reports "Bootstrapped 100%", the client is *offline*. Users read the encrypted cache (or an invite file's signed snapshot), and posts, comments and votes are signed and queued, never sent around Tor. Once Tor is ready, queued invites are applied, the outbox is flushed and communities sync.
+* **First run in the browser.** The UI starts with no store. Creating, unlocking and restoring happen on the token-protected loopback page (same CSRF, Host and Origin checks as every other POST). The suggested passphrase is 100 random bits, generated locally.
+* **Residual:** Tor's own state (consensus, guard choice, logs at notice level) is written unencrypted to `<store>.tor/`, mode 0700. It shows that Tor was used on this device; it doesn't show what was read or posted. Use full-disk encryption, or point `--tor` at an existing Tor.
+
+### Discovery, invites and search
+
+* **Directories** are signed lists that anyone can publish. None is authoritative and the client merges those the user follows. A directory can list a malicious community, but joining still needs the user's click, and the community's own charter chain is verified as usual.
+* **Invites (starter packs)** are signature-checked when parsed. A pack can add relays, directories and lists, but **trust anchors and hiding lists only take effect if the signer is a current moderator** of the community, according to the charter chain the client verified itself after syncing. A forged or non-moderator pack can't inject trust: its lists arrive only as warnings. Invite files are capped at 16 MiB and 5000 events, every event is verified, and only events of the invited communities are imported.
+* **Lurker privacy.** Lists, directories and server searches are fetched on a **fresh Tor circuit per object or query**, never on a persona's circuit and never signed. So no relay sees one connection asking for a user's whole set of subscriptions, and no lookup is tied to an identity. Local search (BM25 over the encrypted cache) never touches the network. Recommendations are computed only from data already on the device, and nothing is sent.
+* **Server search is opt-in** (Settings, off by default). The relay sees the search words, but not who searched. *Residual:* rare search words, especially when combined with an unusual join soon after, can still hint at interests. Keep server search off for sensitive topics; local search covers everything already synced.
+* **Public Nostr feeds** are read-only, use a dedicated isolation token, and render notes as plain text (no images, no link previews). Agora never publishes to them.
+* *Proof:* `tests/journey.rs` (invite verification, directory, local and server search, joining from search results) and `tests/leak_audit.rs` (`discovery_and_onboarding_only_talk_to_socks`: browser onboarding, invite, directory and list lookups, server search, Nostr feed, recovery kit and invite QR; SOCKS only, no DNS, at least 6 distinct isolation tokens). Parsers are fuzzed (`social` target).
+
+### Composable moderation (label lists)
+
+* Lists are signed, replaceable and capped at 240 entries, and they're applied on the device. Users choose per list whether matches are *hidden* or only *flagged*. A community's charter can adopt lists (hide by default), and each member can opt out of those per community.
+* Following a list is never announced, and mutes are local only.
+* **Abuse resistance.** A list can only change what *its subscribers* see. It never touches relays or other users. A user's own content and votes are never hidden from them, so a hostile list can't make someone believe their post was removed. Votes from hidden or muted keys don't count in that viewer's ranking. *Residual:* a widely followed but malicious list can suppress honest users for its followers. Mitigations: lists are attributable (signed), the UI shows which list flagged an item and why, and switching a list to "warn" or unfollowing it is one click.
+
+### Identity recovery
+
+* **Recovery kit + code.** The kit is AEAD ciphertext under Argon2id of a random 128-bit code (not a user-chosen passphrase), so a stolen kit can't be brute-forced. The code has a checksum (typos are detected before decryption) and is shown only on explicit request, on a no-store page.
+* **Shamir pieces (k-of-n)** over GF(2^8). Fewer than k pieces reveal nothing. An integrity tag rejects mixed or damaged pieces. Pieces restore every seed-derived persona; communities are rejoined through invites.
+* **Burner personas** use independent random keys and are excluded from kits and pieces by design, so a compromised backup can never reveal or link them.
+* Restored personas get a fresh "first seen" time, so relays apply new-key PoW and rate limits as usual.
+* *Residual:* anyone holding the kit and the code, or k pieces, *is* the user. Keep the code apart from the kit, and give pieces to people who don't know each other. Kits and pieces don't expire; making a new identity is the only revocation.
+* *Proof:* `agora-client` recovery tests (every k-subset restores, k−1 pieces are consistent with any secret, typo and wrong-code handling), `tests/journey.rs` (lose the device, restore in the browser, same key and communities), `tests/app_api.rs`. Parsers are fuzzed (`recovery` target).
+
+### Native apps (desktop, C ABI)
+
+* The **GPUI desktop app** and the **C ABI** (`agora-ffi`) are thin layers over `agora_client::api::Session`, so all network I/O still goes through the client core and its transports.
+* GPUI's HTTP client is replaced with `BlockedHttpClient`. The app never loads URIs, never opens URLs, and paints QR codes itself. A static test forbids those APIs. Launched under the leak shim, the app makes only local Unix-socket connections (display server, D-Bus).
+* The C ABI catches panics, checks UTF-8, and returns owned strings. *Proof:* a C program linked against `libagora_ffi` runs an invite join and sync in Tor mode under the leak shim: SOCKS only, no DNS (`tests/app_api.rs`).
+* *Residual:* the desktop app pulls in GPUI's large dependency tree (14 "unmaintained" advisories, no vulnerabilities; see SECURITY_AUDIT.md). It runs only on the user's own data, and none of that code is in the network path.
+
+### Community nodes
+
+* `agora-relay node up` binds the relay to 127.0.0.1 and publishes it only as an onion service with Tor's PoW defences, intro rate limits, stream caps and an optional bandwidth cap.
+* Storage caps keep a full disk from taking a node down silently. When the database is full, only governance events (charters, moderation, appeals, deletions) are still accepted, so a community can always migrate away.
+* `/health` shows public numbers only.
+* Hash lists dropped into `hashlists/` and the optional screening command run on the server only. The screening command runs with a cleared environment and fails closed by default. The uploader only learns that the upload was rejected, never why or against which list.
+* Search uses quoted FTS5 terms, so queries can't inject FTS syntax (fuzzed: `social` target).
+
 ## Out of scope
 
 * A global passive adversary correlating Tor traffic end to end.

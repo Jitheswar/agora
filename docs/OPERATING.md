@@ -1,5 +1,42 @@
 # Operating a relay
 
+## One-command community node
+
+The quickest way to host a community: one command sets up and runs the relay, the Blossom media
+mirror, the hash-list screening hook and a Tor onion service with DoS defences, storage caps and
+a health endpoint.
+
+```sh
+agora-relay node up --dir ~/agora-node --name "my community node" \
+    --max-db-mb 4096 --max-media-mb 16384 --bandwidth-kib 512
+```
+
+On first run it creates `~/agora-node/` (mode 0700) with:
+
+* `relay.toml`: the relay config, with a `[node]` section for the bandwidth cap. Edit it and restart; `node up` never overwrites it.
+* `hashlists/`: drop `*.sha256` and `*.phash` files from your hash-list provider here. They're imported at start and every 10 minutes.
+* `tor/`: a private Tor instance, its torrc (regenerated on every start), and the onion service keys. Back up `tor/hs/` to keep your `.onion` address.
+* `node.json`: the relay and media addresses to give to communities.
+
+It prints the node's `ws://....onion` (relay) and `http://....onion` (media) addresses. Add them to a
+community: a moderator runs `agora charter propose <community> --relay <existing> --relay ws://<new>.onion`,
+and the next sync copies the community's history onto your node.
+
+* The relay listens on 127.0.0.1 only and is reachable only through the onion address.
+* Tor runs as a child process tied to the node (`__OwningControllerProcess`), so it stops when the node stops.
+* The onion service has PoW defences, intro-point rate limits and stream caps. `--bandwidth-kib` sets `BandwidthRate` (burst = 2×).
+* `--no-tor` runs a local test node with no onion service (this machine only).
+
+```sh
+agora-relay node status --dir ~/agora-node     # events, blobs, sizes vs. caps, hash-list entries, Tor bootstrap
+curl -s http://127.0.0.1:7777/health           # {"status":"ok","events":...,"db_bytes":...,"storage_full":false,...}
+```
+
+For a server, `deploy/agora-node.service` is a hardened systemd unit for `node up`
+(install the binaries, `useradd --system agora`, then `systemctl enable --now agora-node`).
+
+The sections below configure a relay by hand.
+
 A relay is one binary (`agora-relay`) plus the media worker (`agora-media-worker`, placed next to it). It serves Nostr WebSocket, NIP-11, and Blossom on one port. Bind it to loopback and publish it as a Tor onion service.
 
 ## Install
@@ -48,7 +85,24 @@ uploads_per_hour_per_pubkey = 30
 worker_timeout_secs = 30
 phash_distance = 6
 max_concurrent_jobs = 4
+hashlist_dir = "/var/lib/agora/hashlists"   # *.sha256 / *.phash, re-imported every 10 min
+screen_command = []                          # e.g. ["/usr/local/bin/my-screen"]; see below
+screen_timeout_secs = 20
+screen_fail_closed = true
+
+[storage]          # 0 = unlimited
+max_db_mb = 8192   # when full, only governance events (charters, moderation, appeals, deletions) are accepted
+max_media_mb = 32768
 ```
+
+**Screening hook.** `screen_command` runs for every upload, after the media has been sanitized. It
+gets the blob on stdin and `AGORA_SHA256`, `AGORA_MIME` and `AGORA_PHASH` in a clean environment.
+Exit 0 allows the upload and exit 1 rejects it. Any other exit, a crash or a timeout rejects it too,
+unless you set `screen_fail_closed = false`. Use it to plug in a provider's matching service or a
+local classifier. Rejections are counted in `stats` (`screening_hits`). The uploader only gets a generic "upload rejected by server policy" (HTTP 451), never the reason or the list.
+
+**Health.** `GET /health` returns public numbers only: status, version, uptime, event and blob counts,
+database and media size against their caps, `storage_full`, and the number of connections.
 
 ## Publish as an onion service
 
@@ -95,7 +149,7 @@ For each event, in order:
 5. Rate limits per connection, per key, per new key, and globally.
 6. The duplicate-content throttle.
 
-Queries are limited per connection and have a deadline.
+Queries are limited per connection and have a deadline. NIP-50 `search` filters use the FTS5 index; terms are quoted, so FTS syntax in a query is treated as text.
 
 ## Backups and seizure
 
