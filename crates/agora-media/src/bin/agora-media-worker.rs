@@ -83,7 +83,7 @@ fn selftest_escape() -> Vec<u8> {
         }
         Err(e) => log.push_str(&format!("open denied ({e}); ")),
     }
-    match std::net::UdpSocket::bind("0.0.0.0:0") {
+    match std::net::UdpSocket::bind("0.0.0.0:0") { // leak-check: allow (sandbox escape probe; must be denied)
         Ok(_) => return [&[0u8][..], b"ESCAPED socket"].concat(),
         Err(e) => log.push_str(&format!("socket denied ({e}); ")),
     }

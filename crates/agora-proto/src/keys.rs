@@ -18,11 +18,17 @@ impl std::fmt::Debug for Keys {
 
 impl Keys {
     pub fn generate() -> Self {
-        Self::from_signing_key(SigningKey::random(&mut OsRng))
+        // Rejection-sample: an invalid scalar (zero or >= n) has probability ~2^-128.
+        loop {
+            let mut b = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, b.as_mut());
+            if let Some(k) = Self::from_secret_bytes(&b) { return k; }
+        }
     }
     /// Build from 32 secret bytes. Fails for zero / out-of-range scalars.
     pub fn from_secret_bytes(b: &[u8; 32]) -> Option<Self> {
-        SigningKey::from_bytes(b).ok().map(Self::from_signing_key)
+        let fb = zeroize::Zeroizing::new(k256::FieldBytes::from(*b));
+        SigningKey::from_bytes(&fb).ok().map(Self::from_signing_key)
     }
     fn from_signing_key(sk: SigningKey) -> Self {
         let mut pk = [0u8; 32];
@@ -47,7 +53,7 @@ impl Keys {
 
 /// Verify a BIP-340 signature. Never panics on malformed input.
 pub fn verify32(pk: &PubKey, msg: &[u8; 32], sig: &[u8; 64]) -> bool {
-    let Ok(vk) = k256::schnorr::VerifyingKey::from_bytes(&pk.0) else { return false };
+    let Ok(vk) = k256::schnorr::VerifyingKey::from_bytes(&k256::FieldBytes::from(pk.0)) else { return false };
     let Ok(sig) = k256::schnorr::Signature::try_from(&sig[..]) else { return false };
     vk.verify_raw(msg, &sig).is_ok()
 }

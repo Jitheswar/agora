@@ -55,10 +55,10 @@ impl Db {
         let epoch = Instant::now();
         let mut readers = Vec::new();
         for _ in 0..4 {
-            let r = open(&path)?;
+            let mut r = open(&path)?;
             let deadline = Arc::new(AtomicU64::new(u64::MAX));
             let d = deadline.clone();
-            r.progress_handler(2000, Some(move || epoch.elapsed().as_millis() as u64 > d.load(Ordering::Relaxed)));
+            r.progress_handler(2000, Some(move || epoch.elapsed().as_millis() as u64 > d.load(Ordering::Relaxed)))?;
             readers.push((Mutex::new(r), deadline));
         }
         Ok(Arc::new(Self { writer: Mutex::new(w), readers, next: AtomicUsize::new(0), epoch }))

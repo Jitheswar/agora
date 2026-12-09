@@ -14,7 +14,9 @@ const DOMAIN: &[u8] = b"agora-release-sig-v1\n";
 
 pub fn keygen(secret_out: &Path) -> Result<String> {
     if secret_out.exists() { bail!("{} exists; refusing to overwrite a signing key", secret_out.display()); }
-    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+    let sk = SigningKey::from_bytes(&seed);
     let hexsk = zeroize::Zeroizing::new(hex::encode(sk.to_bytes()));
     #[cfg(unix)]
     {

@@ -419,7 +419,8 @@ impl Agora {
         seeds.extend(self.my_pubkeys());
         seeds.extend(self.store.data.trusted.iter().copied());
         let quorum = self.joined(c).map(|j| j.relays.len().clamp(1, 2)).unwrap_or(1);
-        let model = TrustModel::build(self.opts.trust.clone(), now(), &seeds, &self.age_anchors(quorum), &votes);
+        let reporters: Vec<PubKey> = self.events_of_kind(c, REPORT).map(|e| e.pubkey).collect();
+        let model = TrustModel::build_with(self.opts.trust.clone(), now(), &seeds, &self.age_anchors(quorum), &votes, &reporters);
         Ok((model, votes, ms))
     }
 

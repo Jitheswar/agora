@@ -1,0 +1,70 @@
+# Security audit
+
+Results as of 2026-12-09. Reproduce each section with the commands shown.
+
+## Tests: `cargo test --workspace`
+
+76 passed, 0 failed. 3 tests are ignored: the real-Tor test needs a `tor` binary, and two are generators.
+
+| suite | proves |
+|---|---|
+| `agora-e2e/tests/failover.rs` | Relays are killed, wiped and restarted mid-session. Publishing and reading keep working, and the wiped relay is repaired, including the charter. |
+| `agora-e2e/tests/tor.rs` (`--ignored`) | Two real Tor onion-service relays. One is killed, and the client fails over over Tor. Passed in 88 s. |
+| `agora-e2e/tests/tor.rs` | The SOCKS layer always sends hostnames (ATYP=DOMAIN). Each persona and the shared fetches use distinct random isolation tokens. When a seized relay is replaced, each persona's events are re-sent only on that persona's own circuit. |
+| `agora-e2e/tests/leak_audit.rs` | The real `agora` binary runs a full session under an LD_PRELOAD shim (`tools/leakcheck`): init, create, post with an image, sync, feed, persona switch, comment, vote, media download. Result: **11 connections, all to the SOCKS port; 0 DNS lookups.** |
+| `agora-e2e/tests/no_sockets.rs` | Static check: no crate outside `agora-net` opens outbound sockets, resolves names, or depends on an HTTP client. The one allowlisted line is the media sandbox's escape probe, which must be denied. |
+| `agora-relay/tests/redteam_relay.rs` | Relay-side PoW, anti-backdating, rate limits, the duplicate throttle, and the query deadline. |
+| `agora-media` | Metadata removal (EXIF/GPS/XMP/ICC; MP4 udta/meta), sandbox escape attempts killed by seccomp, Landlock enforcement, and hash-list matching. |
+
+## Red team: `cargo run --release -p agora-sim -- 5`
+
+All scenarios pass on all 5 seeds. Summary in THREAT_MODEL.md. Baseline without an attack: Kendall τ ≈ 0.83 between Top ranking and true quality, 0 honest users wrongly clustered, ranking 10k votes in ≈ 80 ms.
+
+## Fuzzing: `cargo +nightly fuzz`, libFuzzer + ASan
+
+| target | input | executions (total) |
+|---|---|---|
+| event_json | event parse → verify → parse_item → roundtrip | 10.9M |
+| client_msg | client wire messages + roundtrip | 11.4M |
+| relay_msg | relay wire messages | 10.6M |
+| filter | REQ filters + roundtrip + matching | 7.2M |
+| rules | feed-rule DSL | 9.0M |
+| plugin | arbitrary WASM modules (fuel and memory caps) | 3.1M |
+| links_theme | link sanitizer, theme parser, control stripping, endpoint parser | 2.3M |
+| trust | structure-aware vote graphs → trust and ranking (finite, bounded) | 0.26M |
+| blossom_auth | Authorization header parsing | 16.7M |
+| media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite, check_clean, pHash | 9.1M |
+
+**0 crashes and 0 panics in product code.** One finding came from the harness itself. A too-naive assertion (`!url.contains("utm_")`) fired on a hostname that happened to contain "utm_". The harness now parses query keys; there was no product bug.
+
+Seed corpora: `cargo test -p agora-e2e --test fuzz_seeds -- --ignored`.
+
+## Dependencies: `cargo audit`
+
+The first audit flagged three advisories:
+
+* RUSTSEC-2026-0387 (crypto-bigint timing, via k256 0.13);
+* RUSTSEC-2026-0620 (curve25519-dalek AVX-512, via ed25519-dalek 2);
+* RUSTSEC-2026-0459 (bundled SQLite CVE, via rusqlite 0.32).
+
+All three were fixed by upgrading to k256 0.14, ed25519-dalek 3 and rusqlite 0.43. Re-audit: **0 vulnerabilities**.
+
+## Static analysis
+
+`cargo clippy --workspace --all-targets -- -D warnings`: clean.
+
+## Side-channel review
+
+| channel | mitigation | evidence |
+|---|---|---|
+| Tor timing correlation | timestamp fuzz, publish jitter, randomized persona-switch delay, per-persona circuits | tor.rs isolation test |
+| Cross-persona leaks | HKDF personas, random isolation tokens, repair on the owner's circuit, no shared metadata | tor.rs |
+| Timestamp spoofing | relay future/backdate windows; age from relay-receipt quorum | redteam_relay.rs, sim "sleepers" |
+| Device forensics | Argon2id + XChaCha20-Poly1305 store, atomic writes, zeroized secrets, panic-wipe, stdin bodies | store tests |
+| Link previews | none fetched; tracking stripped; punycode hosts | links tests, fuzz |
+| Plugin boundary | WASM without imports; fuel and memory caps | plugin tests, fuzz |
+| Media metadata | sandboxed re-encode; MP4 box zeroing; verification | media tests |
+| DNS / clearnet | remote DNS only, loopback-only dev transport | leak_audit.rs, no_sockets.rs |
+| Hostile relay | PoW demand capped at 24 bits; invalid events mark the relay as misbehaving | client tests |
+
+Residual risks are documented in THREAT_MODEL.md.

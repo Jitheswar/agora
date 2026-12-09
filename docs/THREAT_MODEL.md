@@ -1,0 +1,127 @@
+# Threat model
+
+## Assets
+
+1. **User anonymity.** No link from a persona to a real identity, IP address, or device, and no link between two personas of the same user.
+2. **Availability.** A community stays readable and writable while at least one of its relays or a reachable mirror survives.
+3. **Integrity.** Nobody can forge, alter or silently reorder content, votes, moderation, or the charter.
+4. **Ranking quality.** Hot, Best and Top reflect honest members, not bots or brigades.
+5. **Device secrets.** Keys and history stay unreadable on a seized, locked device.
+
+## Adversaries
+
+| adversary | capabilities |
+|---|---|
+| Relay operator (malicious or coerced) | sees every event sent to its relay, connection timing, and Tor circuits (not IPs); can drop, delay, or withhold; can be seized or shut down |
+| Network observer (ISP or local) | sees that you use Tor |
+| Spammer or botnet | unlimited keys, CPU for PoW, patience (sleepers), coordination |
+| Coerced or rogue moderator | holds a moderator key |
+| Device seizure | a powered-off or locked device |
+| Malicious content | crafted images, video, JSON, WASM plugins, links, themes |
+| Global passive adversary | observes both ends of Tor: out of scope, as with Tor itself |
+
+## Defenses by asset
+
+### Anonymity
+
+* **Keys.** Keys come from a random seed stored only in the encrypted store. Personas are derived with HKDF (`info = persona index`), and published data contains nothing that links one persona to another.
+* **Network.** Every connection goes through Tor SOCKS5 with ATYP=DOMAIN, so hostnames are never resolved locally. Each persona uses a random SOCKS username, so Tor's IsolateSOCKSAuth gives it separate circuits. Shared fetches use another random token. Isolation tokens are random rather than derived from keys. *Proof:* `agora-e2e/tests/tor.rs` (SOCKS isolation, including repair) and `tests/leak_audit.rs`. The leak audit runs the real CLI under an LD_PRELOAD shim and asserts that every `connect` goes only to the SOCKS port and that no DNS lookup happens.
+* **No clearnet.** The only transports are Tor and a loopback-only development transport, which refuses non-loopback addresses. A static check (`tests/no_sockets.rs`) confirms that no crate outside `agora-net` opens outbound sockets, resolves names, or depends on an HTTP client.
+* **Timing correlation:**
+  * `created_at` is fuzzed backwards by up to 30 s.
+  * Publishing waits a random 0-1.5 s.
+  * When a *different* persona published recently, the client waits a randomized gap (default 20-40 s), so back-to-back activity on one device doesn't link two personas at a relay.
+  * Residual risk: a relay that sees a persona's circuit reconnect at the same moments as another's can still correlate over long periods. Use separate devices or Tor instances for high-risk personas.
+* **Timestamp spoofing:**
+  * Relays reject `created_at` more than 5 minutes in the future.
+  * Relays reject events older than 48 h before the key was first seen at that relay. This stops fake account age.
+  * Clients take account age from the earliest *relay-receipt quorum*, not from self-asserted timestamps.
+* **Media:**
+  * Images are decoded and re-encoded inside a sandboxed worker, which drops EXIF, XMP, ICC and comments.
+  * An optional "unlink" step adds ±1 perturbation to pixels, so identical uploads from two personas have different hashes.
+  * For MP4, metadata boxes (udta, meta, ©xyz GPS, …) are overwritten in place with zeroed `free` boxes.
+  * `check_clean` verifies the output.
+  * Residual: video frames are not re-encoded, so content or sensor noise can still identify a camera. Never post originals you've shared elsewhere.
+* **Links:** No link previews are fetched. Links are shown, never auto-loaded. Tracking parameters (utm_*, fbclid, gclid, …) and fragments are removed, and URLs carrying credentials are rejected. Hosts are shown in their punycode form, which exposes IDN homographs.
+* **Plugins and themes:**
+  * WASM plugins get no imports at all (no I/O, clock, or network), 200k fuel per call, and 1 MiB of memory. They return only a number.
+  * Themes are a validated palette.
+  * Terminal control characters are stripped from all rendered content.
+
+### Availability and censorship resistance
+
+* Every charter lists several relays and media servers run by independent operators.
+* Clients publish to all of them, query all of them, fail over automatically, and repair a wiped or replaced relay. *Proof:* `tests/failover.rs` and the real-Tor onion test, which kills a relay mid-session.
+* Media is content-addressed and uploaded everywhere.
+* Relays can be added through a charter revision.
+* The transport trait allows non-Tor transports (e.g. Alternet) without touching higher layers.
+* Residual risk: repair only covers events within relay backdating limits. Events older than 48 h relative to a key's first appearance at a *new* relay are refused there, so a brand-new replacement relay holds history only through clients' local caches.
+
+### Integrity
+
+* Everything is signed. Ids are content hashes. Media is hash-verified.
+* The charter chain and moderation evaluation are deterministic, so a relay can withhold events but can't change their outcome.
+* Withholding is mitigated by querying several relays.
+
+### Moderation that survives moderator loss or coercion
+
+* Moderator teams are m-of-n.
+* A coerced moderator's removals are countered one-for-one by honest moderators.
+* Removing a moderator through a charter revision voids all of their actions.
+* If the whole team is captured, users fork-view locally, or re-found the community. Content is portable because it is just signed events.
+* The moderation log is public.
+* Appeals are restricted to the affected party and cost PoW.
+
+### Ranking quality (anti-manipulation)
+
+Mechanisms:
+
+* **PoW**, with more for new keys and for reports.
+* **Rate limits**, with 20 events per hour for new keys.
+* **Duplicate-content throttle.**
+* **Trust:**
+  * Personalized PageRank from the moderators, the viewer's own personas, and keys the viewer trusts. Damping is 0.7 and scores are normalized by reach.
+  * The age ramp starts at 1 day and reaches full weight at 14 days. Downvotes count only from accounts at least 3 days old.
+  * An unendorsed account counts at a baseline of 0.2, with log compression after 2 voices.
+  * All unendorsed downvotes on an item together are capped at 3 voices.
+  * All unendorsed reporters of an item together count as at most 1 voice.
+* **Cluster dampening.** Voters with highly similar IDF-weighted vote vectors at similar times are merged into the cluster of a higher-trust leader, and each cluster gives one voice per item. Clustering never absorbs seeds and never absorbs into a lower-trust leader, so bots copying honest users can't frame them.
+* **Ranking gates.** Hot and Rising exclude items that have no earned upvotes and an unendorsed author, and show at most 3 items per author.
+
+Red-team results (`cargo run --release -p agora-sim -- 5`, all 5 seeds pass; see SECURITY_AUDIT.md):
+
+| attack | result |
+|---|---|
+| burst spam (2000 posts) | 0 in the top 25 of Hot, Rising and Top |
+| naive coordinated bots (500) | collapse to 1 voice |
+| astroturf, camouflaged (300 / 3000 bots) | target never reaches Hot; the top-10 is unchanged |
+| sleepers (200 aged accounts) | 0 earned trust; target never reaches Hot |
+| bought endorsement (1 honest member endorses a squad of 30) | squad earns < 0.01 trust, 1 voice |
+| downvote burying (300 / 3000 bots) | effective weight ≤ 3; victim moves from #1 to #2 |
+| framing (bots copy honest voters) | 0 honest users absorbed, 0 trust drop |
+| report flood (1000 reporters per target) | flood weight ≤ 1; the genuine report stays first in the queue |
+
+Known residual risks:
+
+* Camouflaged bots that vote diversely are **not** clustered, so each stays an individual voice. They carry no earned trust, though, and the baseline and log compression bound them: 3000 such bots couldn't push a target into Hot. Their remaining effect on Top for new items is the cost of letting unendorsed newcomers be heard at all.
+* Honest communities with *no* moderator activity have weak trust seeds. Ranking then degrades toward the age-gated baseline, which is still bounded.
+
+### Device
+
+* **Store.** The store is a single file encrypted with XChaCha20-Poly1305 under a key from Argon2id (19 MiB, 2 iterations; configurable). Writes are atomic through a temporary file and rename. A byte budget evicts old cached content.
+* **Panic wipe.** Overwrites the store and deletes it. Residual: SSD wear levelling and filesystem journals may keep old blocks, so use full-disk encryption.
+* **Shell history.** `--body -` and `comment <id> -` read from stdin, keeping text out of shell history and `ps`.
+* The passphrase is read without echo. `AGORA_PASSPHRASE` exists for automation; avoid it on shared machines.
+
+### Server-side screening
+
+* Relays compare uploads against operator-imported hash lists: exact SHA-256 values and 64-bit pHashes within a Hamming radius.
+* The comparison runs on the relay, inside the sandboxed worker, and the lists never reach clients.
+* A matching upload is refused and its hash blocked.
+* Residual: pHash can be evaded by heavy transforms and can produce false positives. Operators should review matches.
+
+## Out of scope
+
+* A global passive adversary correlating Tor traffic end to end.
+* A compromised device OS while it is unlocked.
+* Content-based stylometry linking personas. Users should vary their writing.

@@ -10,7 +10,7 @@ name = "agora-release"
 path = "src/main.rs"
 
 [dependencies]
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
 rand = { workspace = true }
 sha2.workspace = true
 hex.workspace = true

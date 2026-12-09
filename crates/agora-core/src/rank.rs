@@ -114,12 +114,12 @@ pub fn triage_reports(model: &TrustModel, reports: &[Report]) -> Vec<ReportGroup
     let mut by_target: HashMap<EventId, Vec<&Report>> = HashMap::new();
     for r in latest.into_values() { by_target.entry(r.target).or_default().push(r); }
     let mut out: Vec<ReportGroup> = by_target.into_iter().map(|(target, rs)| {
-        let t = model.tally(rs.iter().map(|r| (&r.reporter, 1i8)));
+        let (weight, voices) = model.report_weight(rs.iter().map(|r| &r.reporter));
         let mut reasons: HashMap<ReportReason, usize> = HashMap::new();
         for r in &rs { *reasons.entry(r.reason).or_default() += 1; }
         let mut reasons: Vec<_> = reasons.into_iter().collect();
         reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.as_str().cmp(b.0.as_str())));
-        ReportGroup { target, target_author: rs[0].target_author, weight: t.up, raw: rs.len(), voices: t.up_voices, reasons }
+        ReportGroup { target, target_author: rs[0].target_author, weight, raw: rs.len(), voices, reasons }
     }).collect();
     out.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal).then(a.target.cmp(&b.target)));
     out

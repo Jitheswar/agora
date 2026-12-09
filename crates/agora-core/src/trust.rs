@@ -53,13 +53,15 @@ pub struct Params {
     /// Unearned DOWNvotes are compressed harder and saturate: burying needs earned trust.
     pub down_knee: f64,
     pub down_cap: f64,
+    /// All unendorsed reporters of one item together count as at most this many voices.
+    pub report_unearned_cap: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Self {
             min_age_days: 1.0, ramp_days: 14.0, down_min_age_days: 3.0, baseline: 0.2, damping: 0.7, iterations: 40,
-            sim_threshold: 0.5, min_common: 3, time_tau_secs: 900.0, time_floor: 0.6, unearned_knee: 2.0, down_knee: 1.0, down_cap: 3.0,
+            sim_threshold: 0.5, min_common: 3, time_tau_secs: 900.0, time_floor: 0.6, unearned_knee: 2.0, down_knee: 1.0, down_cap: 3.0, report_unearned_cap: 1.0,
         }
     }
 }
@@ -109,9 +111,15 @@ fn clamp01(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) } }
 impl TrustModel {
     /// first_seen: credible age anchor per key (unix secs). Unknown => brand new.
     pub fn build(params: Params, now: u64, seeds: &[PubKey], first_seen: &HashMap<PubKey, u64>, votes: &[VoteRec]) -> Self {
+        Self::build_with(params, now, seeds, first_seen, votes, &[])
+    }
+
+    /// Like build, also registering extra accounts (e.g. reporters who never voted)
+    /// so they get their baseline/age weight rather than being unknown.
+    pub fn build_with(params: Params, now: u64, seeds: &[PubKey], first_seen: &HashMap<PubKey, u64>, votes: &[VoteRec], extra: &[PubKey]) -> Self {
         let p = params;
         let mut accts: HashMap<PubKey, Acct> = HashMap::new();
-        let mut keys: Vec<PubKey> = votes.iter().flat_map(|v| [v.voter, v.author]).chain(seeds.iter().copied()).collect();
+        let mut keys: Vec<PubKey> = votes.iter().flat_map(|v| [v.voter, v.author]).chain(seeds.iter().copied()).chain(extra.iter().copied()).collect();
         keys.sort();
         keys.dedup();
         for k in &keys {
@@ -243,6 +251,15 @@ impl TrustModel {
     fn compress(&self, x: f64) -> f64 {
         let k = self.params.unearned_knee;
         if x <= k { x } else { k + (1.0 + x - k).ln() }
+    }
+
+    /// Report weight for one target: earned trust of distinct clusters, plus ALL
+    /// unendorsed reporters capped at report_unearned_cap voices. Reports only
+    /// order the moderator queue; they never hide anything by themselves.
+    pub fn report_weight<'a>(&self, reporters: impl IntoIterator<Item = &'a PubKey>) -> (f64, usize) {
+        let t = self.tally(reporters.into_iter().map(|k| (k, 1i8)));
+        let unearned = (t.up - t.earned_up).max(0.0).min(self.params.report_unearned_cap);
+        (t.earned_up + unearned, t.up_voices)
     }
 
     /// Aggregate (voter, direction) pairs for one target into a trust-weighted tally.

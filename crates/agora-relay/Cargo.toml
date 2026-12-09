@@ -20,7 +20,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 axum = { version = "0.7", features = ["ws"] }
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 base64 = "0.22"

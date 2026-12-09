@@ -106,7 +106,8 @@ impl World {
     pub fn seeds(&self) -> Vec<PubKey> { self.accts.iter().filter(|a| a.role == Role::Mod).map(|a| a.pk).collect() }
     pub fn model(&self) -> TrustModel {
         let votes = dedup(&self.votes);
-        TrustModel::build(Params::default(), NOW, &self.seeds(), &self.first_seen(), &votes)
+        let reporters: Vec<PubKey> = self.reports.iter().map(|r| r.reporter).collect();
+        TrustModel::build_with(Params::default(), NOW, &self.seeds(), &self.first_seen(), &votes, &reporters)
     }
     pub fn rank(&self, sort: Sort) -> (TrustModel, Vec<Scored>) {
         let model = self.model();
