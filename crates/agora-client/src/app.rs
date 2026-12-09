@@ -666,6 +666,11 @@ impl Agora {
 
     pub async fn fetch_media(&self, c: &EventId, m: &MediaRef) -> Result<Vec<u8>> {
         if self.store.data.settings.data_saver { return Err(media::MediaClientError::DataSaver.into()); }
+        self.fetch_media_now(c, m).await
+    }
+
+    /// Fetch regardless of data-saver mode: for media the user explicitly asked to load.
+    pub async fn fetch_media_now(&self, c: &EventId, m: &MediaRef) -> Result<Vec<u8>> {
         let servers = self.joined(c)?.media.clone();
         Ok(media::fetch(self.pool.transport().as_ref(), m, &servers, &self.media_iso, 64 << 20).await?)
     }

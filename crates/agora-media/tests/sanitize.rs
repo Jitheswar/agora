@@ -210,7 +210,8 @@ fn minimal_mp4_is_scrubbed_in_place() {
     for m in [MP4_SECRET, "+12.34-056.78", "SecretModel"] {
         assert!(!contains(&out.bytes, m), "{m}");
     }
-    assert!(contains(&out.bytes, "fake-sample-data"), "media data must be untouched");
+    // This skeleton has no sample tables, so its whole mdat payload is unreferenced and zeroed.
+    assert!(!contains(&out.bytes, "fake-sample-data"), "unreferenced mdat bytes must be zeroed");
     let boxes = mp4::walk(&out.bytes).unwrap();
     assert!(boxes.iter().all(|b| !mp4::is_metadata(&b.typ)));
     // Every box kept its position and size.

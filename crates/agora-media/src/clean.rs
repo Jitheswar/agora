@@ -12,8 +12,11 @@ use crate::{mp4, sniff, MediaError, MediaKind};
 ///   are rejected, as are CRC errors and data after `IEND`.
 /// * GIF: comment and plain-text extensions, application extensions other than a bare
 ///   `NETSCAPE2.0`/`ANIMEXTS1.0` loop count, unknown extensions and data after the trailer.
-/// * MP4: any `udta`/`meta`/`uuid`/other metadata box, non-zero `mvhd`/`tkhd`/`mdhd` times and
-///   non-zero `free`/`skip` padding.
+/// * MP4: any `udta`/`meta`/`uuid`/other metadata box, non-zero `mvhd`/`tkhd`/`mdhd` times,
+///   non-zero `free`/`skip` padding, SEI NAL units in H.264/HEVC video samples, and non-zero
+///   sample data or sample descriptions in tracks that are neither audio nor video (timed
+///   metadata, subtitles, timecode, …) or in `mdat` bytes no track references. Fragmented MP4 is
+///   rejected as unsupported.
 /// * WebP is never accepted (clients convert it during [`crate::sanitize`]).
 ///
 /// `kind` must match the file's magic bytes.
@@ -241,4 +244,8 @@ pub(crate) const METADATA_REASONS: &[&str] = &[
     "mp4 meta box",
     "mp4 uuid box",
     "mp4 metadata box",
+    "mp4 SEI NAL unit",
+    "mp4 non-AV track sample data",
+    "mp4 non-AV sample description",
+    "mp4 unreferenced mdat data",
 ];

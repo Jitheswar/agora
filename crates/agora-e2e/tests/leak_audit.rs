@@ -69,3 +69,47 @@ async fn cli_session_only_talks_to_socks_and_never_resolves() {
     assert!(connects >= 5, "audit saw the session's connections ({connects})\n{lines}");
     eprintln!("leak audit: {connects} connections, all to the SOCKS port; 0 DNS lookups");
 }
+
+/// The browser UI in Tor mode: the UI process (under the shim) may only reach the
+/// SOCKS port, even while serving media to the browser; the browser itself only
+/// ever talks to 127.0.0.1 (enforced by CSP, checked in web_ui.rs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_ui_session_only_talks_to_socks() {
+    use agora_e2e::web::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(so) = shim(tmp.path()) else { eprintln!("SKIP: no C compiler for the LD_PRELOAD shim"); return; };
+    let bins = build_bins();
+    let host = "leak-audit-ui.agora-test-nonexistent";
+    let r = RelayProc::start_public(&tmp.path().join("r"), free_port(), &format!("http://{host}"));
+    let (socks, _l) = fake_socks::spawn(HashMap::from([(host.to_string(), r.port)])).await;
+    let log = tmp.path().join("net.log");
+    let store = tmp.path().join("s.store");
+    let cmd = || { let mut c = Command::new(bins.join("agora")); c.env("LD_PRELOAD", &so).env("LEAKCHECK_LOG", &log).env("AGORA_PASSPHRASE", "correct horse battery").env("AGORA_STORE", &store).env("AGORA_TOR", socks.to_string()); c };
+    assert!(cmd().arg("init").status().unwrap().success());
+    let (mut child, port, token) = spawn_ui(&mut cmd());
+    let (cookie, csrf) = login(port, &token).await;
+    let ck = ("Cookie", cookie.as_str());
+    let urlenc = ("Content-Type", "application/x-www-form-urlencoded");
+    let res = http(port, "POST", "/create", &[ck, urlenc], &form(&[("csrf", &csrf), ("name", "audit"), ("relays", &format!("ws://{host}")), ("media", &format!("http://{host}"))])).await;
+    assert_eq!(res.status, 303, "{}", res.text());
+    let c = res.headers["location"].trim_start_matches("/c/").to_string();
+    let bnd = "b0und";
+    let mp = multipart(bnd, &[("csrf", &csrf), ("community", &c), ("title", "ui audited"), ("body", "x")], Some(("image", "image/png", &png_with_metadata(30, 20, 5))));
+    let res = http(port, "POST", "/post", &[ck, ("Content-Type", &format!("multipart/form-data; boundary={bnd}"))], &mp).await;
+    assert_eq!(res.status, 303, "{}", res.text());
+    let page = http(port, "GET", &res.headers["location"], &[ck], b"").await.text();
+    let src = between(&page, "src=\"", "\"").unwrap().to_string();
+    assert_eq!(http(port, "GET", &src, &[ck], b"").await.status, 200, "media served via Tor fetch");
+    assert_eq!(http(port, "POST", "/sync", &[ck, urlenc], &form(&[("csrf", &csrf), ("back", "/")])).await.status, 303);
+    child.kill().ok(); child.wait().ok();
+
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let allowed = format!("inet 127.0.0.1 {}", socks.port());
+    let mut n = 0;
+    for l in lines.lines() {
+        assert!(!l.starts_with("dns "), "DNS resolution leaked: {l}");
+        if (l.starts_with("connect ") || l.starts_with("sendto ")) && !l.contains(" unix ") { assert!(l.ends_with(&allowed), "non-Tor destination: {l}"); n += 1; }
+    }
+    assert!(n >= 4, "saw the UI session's connections ({n})");
+    eprintln!("ui leak audit: {n} outbound connections, all to the SOCKS port; 0 DNS lookups");
+}

@@ -82,18 +82,16 @@ async fn failover_moderation_and_recovery() {
     bob.save_post(post).unwrap();
     assert_eq!(bob.saved_posts().len(), 1);
 
-    // ---- kill relay 0 mid-flight while bob publishes a burst
-    let killer = {
-        let pid = relays[0].child.as_ref().unwrap().id();
-        tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(150)).await; let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status(); })
-    };
+    // ---- SIGKILL relay 0 in the middle of a publishing burst (after the 3rd
+    // event, deterministically; a timer races with fast machines)
+    let pid = relays[0].child.as_ref().unwrap().id();
     let mut burst = Vec::new();
     for i in 0..10 {
+        if i == 3 { let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status(); }
         let r = bob.comment(0, post, &format!("burst comment number {i}")).await.unwrap();
         assert!(r.accepted() >= 1, "publish must succeed while any relay is up: {:?}", r.results);
         burst.push(r.event.id);
     }
-    killer.await.unwrap();
     relays[0].child.take().map(|mut ch| ch.wait());
     assert!(bob.outbox_len() > 0, "events for the dead relay are queued");
 

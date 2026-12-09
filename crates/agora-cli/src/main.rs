@@ -11,6 +11,8 @@ use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+mod web;
+
 #[derive(Parser)]
 #[command(name = "agora", version, about = "Anonymous communities on Nostr + Tor")]
 struct Cli {
@@ -68,6 +70,8 @@ enum Cmd {
     Outbox(OutboxCmd),
     #[command(subcommand)]
     Settings(SettingsCmd),
+    /// Open the app in your browser: a local, private web interface (loopback only, no JavaScript).
+    Ui { #[arg(long, default_value_t = 0)] port: u16 },
 }
 
 #[derive(Subcommand)]
@@ -186,7 +190,9 @@ async fn main() -> Result<()> {
     let theme = a.store.data.settings.theme.as_deref().and_then(|t| Theme::parse(t).ok()).unwrap_or_default();
     let o = Out { color: std::io::stdout().is_terminal(), theme };
     let me = cli.persona;
+    if let Cmd::Ui { port } = cli.cmd { return web::serve(a, port, me).await; }
     match cli.cmd {
+        Cmd::Ui { .. } => unreachable!(),
         Cmd::Init | Cmd::PanicWipe => unreachable!(),
         Cmd::Persona(PersonaCmd::New { label }) => { let p = a.new_persona(&label)?; println!("persona {} {}", p.index, p.pubkey); }
         Cmd::Persona(PersonaCmd::List) => for p in a.personas() { println!("{:>3}  {}  {}", p.index, p.pubkey, strip_controls(&p.label)); },

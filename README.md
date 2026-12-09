@@ -11,7 +11,7 @@ Agora is like Reddit: you join communities, post text, links, images, GIFs and v
 * ⚖️ **Moderation is fair and visible.** Every moderator action is public and signed. You can appeal. One pressured moderator can't take over a community, because other moderators can overrule them.
 * 🤖 **Bots don't win.** Ranking happens on *your* device. It gives more weight to established, trusted members and treats a swarm of coordinated bots as a single voice. Our attack simulations show spam floods, vote brigades and fake report campaigns all fail.
 
-> **Status:** early software with a command-line client (`agora`). No graphical app yet. If typing commands in a terminal is new to you, the steps below walk through everything.
+> **Status:** early software. You use Agora in your web browser through a private page that runs on your own computer (`agora ui`), or from the terminal. There's no phone app yet.
 
 ---
 
@@ -43,9 +43,36 @@ agora init
 
 Choose a strong passphrase. It encrypts everything Agora stores on your device, which is a single file called `agora.store`. **There is no "forgot password".** Nobody, including us, can recover it.
 
-### 4. Join a community
+### 4. Open the app
 
-Someone shares a community with you as an **id** and a **server address**:
+```sh
+agora ui
+```
+
+This prints a link like `http://127.0.0.1:41234/login?t=…`. Open it in your browser. From there you can:
+
+* **Join a community:** paste the community id and server address someone shared with you.
+* **Start your own community:** you become its first moderator.
+* **Read, post, comment and vote.** You can post text, links, images, GIFs and MP4 video.
+* **Switch personas** from the menu at the top.
+* **Save posts** privately, **report** spam, read the public **mod log**, and **appeal** removals.
+
+![Feed](docs/img/feed.png)
+
+How the page stays private:
+
+* It only works on your computer. It needs the one-time link, and other websites can't talk to it.
+* It runs no JavaScript.
+* Your browser never connects anywhere else. Images and videos are fetched through Tor by Agora itself.
+* Links in posts are shown as text, never opened automatically.
+
+Press **Ctrl-C** in the terminal to stop it.
+
+<img src="docs/img/post-mobile.png" alt="A post on a narrow screen" width="300">
+
+### 5. Or use the terminal
+
+Every feature also works as a command. Someone shares a community with you as an **id** and a **server address**:
 
 ```sh
 agora community join --relay ws://exampleonionaddress.onion <community-id>
@@ -54,8 +81,6 @@ agora feed <community-id>            # what's hot right now
 ```
 
 Other sorts: `--sort new`, `--sort top`, `--sort best`, `--sort rising`.
-
-### 5. Take part
 
 ```sh
 agora show <post-id>                                 # read a post and its comments
@@ -116,7 +141,10 @@ They see posts that are sent to them, since posts are public. They never see you
 Your device does a small "proof of work" for each post. It's almost free for one person and very expensive for a spammer posting thousands of times. New identities do a bit more work for their first day.
 
 **Is there an app for my phone?**
-Not yet. The client library (`agora-client`) is designed so graphical and mobile apps can be built on top of it.
+Not yet. Today you run `agora ui` on a computer and use it in your browser; the page also adapts to narrow screens. The client library (`agora-client`) is built so a native mobile app can be added on top of it.
+
+**Is the browser page safe to use in my normal browser?**
+Yes. The page tells your browser to load nothing except itself: no scripts, no outside images, no fonts, no trackers. Everything that goes on the network is done by Agora over Tor. Links in posts are only shown as text. Paste them into Tor Browser if you want to visit them.
 
 ---
 
@@ -139,7 +167,7 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 | `agora-relay` | relay + Blossom media server with policy and operator admin |
 | `agora-net` | swappable transport: Tor SOCKS5, loopback dev transport |
 | `agora-client` | encrypted store, personas, relay pool with failover and repair |
-| `agora-cli` | the `agora` command |
+| `agora-cli` | the `agora` command and the local browser UI (`agora ui`) |
 | `agora-release` | Ed25519 release signing |
 | `agora-sim` | red-team simulator |
 | `agora-e2e` | end-to-end, Tor, and network-leak tests |

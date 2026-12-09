@@ -39,20 +39,55 @@
 * **Media:**
   * Images are decoded and re-encoded inside a sandboxed worker, which drops EXIF, XMP, ICC and comments.
   * An optional "unlink" step adds ±1 perturbation to pixels, so identical uploads from two personas have different hashes.
-  * For MP4, metadata boxes (udta, meta, ©xyz GPS, …) are overwritten in place with zeroed `free` boxes.
+  * **MP4 is scrubbed in place**, with sizes and offsets unchanged:
+    * Metadata boxes (udta, meta, uuid/XMP, ©xyz GPS, …) become zeroed `free` boxes.
+    * mvhd/tkhd/mdhd timestamps and `hdlr` names are zeroed.
+    * H.264 and HEVC SEI NAL units (encoder strings, camera user data) are rewritten as filler of the same size.
+    * Every non-audio/video track has its samples and descriptions zeroed: GoPro `gpmd` GPS telemetry, `camm` camera motion, subtitles, timecode.
+    * Bytes in `mdat` that no track references are zeroed.
+    * Fragmented MP4 is refused rather than half-scrubbed.
+    * The sanitizer re-checks its own output and fails closed.
+    * *Proof:* `agora-media/tests/mp4_samples.rs`, including a real ffmpeg/x264 file that still decodes after scrubbing.
   * `check_clean` verifies the output.
-  * Residual: video frames are not re-encoded, so content or sensor noise can still identify a camera. Never post originals you've shared elsewhere.
+  * **Residual:**
+    * Pixels and audio are not re-encoded, so image content, sensor noise, or a voice can still identify someone.
+    * In-band metadata of less common codecs (AV1 metadata OBUs, MPEG-4 Part 2 user data, Motion-JPEG EXIF) and AAC fill data are not scrubbed.
+    * Never post originals you've shared elsewhere.
 * **Links:** No link previews are fetched. Links are shown, never auto-loaded. Tracking parameters (utm_*, fbclid, gclid, …) and fragments are removed, and URLs carrying credentials are rejected. Hosts are shown in their punycode form, which exposes IDN homographs.
 * **Plugins and themes:**
   * WASM plugins get no imports at all (no I/O, clock, or network), 200k fuel per call, and 1 MiB of memory. They return only a number.
   * Themes are a validated palette.
   * Terminal control characters are stripped from all rendered content.
 
+### Local web UI (`agora ui`)
+
+The browser is a large attack surface and isn't Tor-aware, so the UI treats it as untrusted:
+
+* **Loopback only.** The UI listens only on 127.0.0.1. Every request needs this run's session cookie (HttpOnly, SameSite=Strict), which is obtained through a one-time random login link printed in the terminal. Other local users and websites can't use it.
+* **DNS rebinding.** The Host header must be `127.0.0.1:<port>` or `localhost:<port>`.
+* **CSRF.**
+  * Every POST carries a per-run token.
+  * A cross-origin `Origin` header is refused.
+  * Redirect targets must be same-site paths, so there are no open redirects.
+* **The browser never touches the network:**
+  * The CSP is `default-src 'none'` and allows only same-origin images, media, styles and forms. There are no scripts at all.
+  * Media is fetched by the client over Tor, verified by hash, and served from the UI's origin with a `sandbox` CSP and `nosniff`.
+  * External links are rendered as text, never as `href`s.
+  * There are no web fonts and no third-party resources. Referrer-Policy is `no-referrer`.
+* **Escaping.** All user content is HTML-escaped after control characters are stripped.
+* **Proof:**
+  * `tests/web_ui.rs` checks authentication, Host/CSRF/Origin rejection, headers, XSS escaping, and that every `src`/`href`/`action` is a same-origin path.
+  * `tests/leak_audit.rs` runs a full UI session in Tor mode under the LD_PRELOAD shim and finds only SOCKS-port connections and 0 DNS lookups.
+* **Residual risks:**
+  * The login link is in the terminal and the browser history for that run. Anyone with your unlocked desktop session can use the UI, just as they could use the CLI.
+  * Browser caches may keep viewed media. Media responses are `private`, and pages are `no-store`.
+  * Use a private window, or Tor Browser, if that matters to you.
+
 ### Availability and censorship resistance
 
 * Every charter lists several relays and media servers run by independent operators.
 * Clients publish to all of them, query all of them, fail over automatically, and repair a wiped or replaced relay. *Proof:* `tests/failover.rs` and the real-Tor onion test, which kills a relay mid-session.
-* Media is content-addressed and uploaded everywhere.
+* Media is content-addressed and uploaded everywhere. Clients fetch a blob by its hash from *any* of the community's media servers (Blossom `GET /<sha256>`), not only from the URL in the post, so media survives the loss of the server it was first uploaded to.
 * Relays can be added through a charter revision.
 * The transport trait allows non-Tor transports (e.g. Alternet) without touching higher layers.
 * Residual risk: repair only covers events within relay backdating limits. Events older than 48 h relative to a key's first appearance at a *new* relay are refused there, so a brand-new replacement relay holds history only through clients' local caches.

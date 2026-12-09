@@ -81,8 +81,10 @@ pub struct Sanitized {
 ///   is applied to the pixels before the EXIF block is discarded, so photos keep their upright
 ///   orientation.
 /// * MP4/MOV: metadata boxes are overwritten in place by zero-filled `free` boxes of the same
-///   size and header timestamps are zeroed; sample data and offsets are untouched, so the output
-///   has exactly the input's length. See [`mp4`].
+///   size and header timestamps are zeroed; SEI NAL units in H.264/HEVC video become filler NAL
+///   units of the same size and the samples of non-audio/video tracks (GPS telemetry, subtitles,
+///   timecode, …) are zeroed. Nothing is moved, so offsets stay valid and the output has exactly
+///   the input's length. Fragmented MP4 is rejected. See [`mp4`].
 ///
 /// The output always passes [`check_clean`].
 pub fn sanitize(bytes: &[u8], limits: &Limits, opts: SanitizeOpts) -> Result<Sanitized, MediaError> {

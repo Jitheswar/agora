@@ -231,3 +231,85 @@ pub mod fake_socks {
         (addr, log)
     }
 }
+
+/// Minimal HTTP/1.1 client for driving the local web UI in tests.
+pub mod web {
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub struct Resp { pub status: u16, pub headers: HashMap<String, String>, pub body: Vec<u8> }
+    impl Resp { pub fn text(&self) -> String { String::from_utf8_lossy(&self.body).into_owned() } }
+
+    pub async fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        if !headers.iter().any(|h| h.0.eq_ignore_ascii_case("host")) { req.push_str(&format!("Host: 127.0.0.1:{port}\r\n")); }
+        for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+        let mut lines = head.lines();
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let mut headers = HashMap::new();
+        for l in lines { if let Some((k, v)) = l.split_once(':') { headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string()); } }
+        let mut body = buf[split + 4..].to_vec();
+        if headers.get("transfer-encoding").is_some_and(|t| t == "chunked") { body = dechunk(&body); }
+        Resp { status, headers, body }
+    }
+
+    pub fn dechunk(mut b: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let nl = b.windows(2).position(|w| w == b"\r\n").unwrap();
+            let n = usize::from_str_radix(std::str::from_utf8(&b[..nl]).unwrap().trim(), 16).unwrap();
+            if n == 0 { return out; }
+            out.extend_from_slice(&b[nl + 2..nl + 2 + n]);
+            b = &b[nl + 2 + n + 2..];
+        }
+    }
+
+    pub fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let enc = |s: &str| s.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect::<String>();
+        pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&").into_bytes()
+    }
+
+    pub fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> { let i = s.find(a)? + a.len(); Some(&s[i..i + s[i..].find(b)?]) }
+
+
+    /// Start 'agora ui' and return (child, port, login token).
+    pub fn spawn_ui(cmd: &mut std::process::Command) -> (std::process::Child, u16, String) {
+        use std::io::{BufRead, BufReader};
+        let port = crate::free_port();
+        let mut child = cmd.args(["ui", "--port", &port.to_string()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut token = String::new();
+        for _ in 0..5 { let mut l = String::new(); out.read_line(&mut l).unwrap(); if let Some(t) = l.trim().split("login?t=").nth(1) { token = t.to_string(); break; } }
+        assert_eq!(token.len(), 64, "login link printed");
+        std::thread::spawn(move || { let mut s = String::new(); while out.read_line(&mut s).map(|n| n > 0).unwrap_or(false) { s.clear(); } });
+        (child, port, token)
+    }
+
+    /// Log in; returns the session cookie and the CSRF token.
+    pub async fn login(port: u16, token: &str) -> (String, String) {
+        let r = http(port, "GET", &format!("/login?t={token}"), &[], b"").await;
+        let cookie = r.headers["set-cookie"].split(';').next().unwrap().to_string();
+        let home = http(port, "GET", "/", &[("Cookie", &cookie)], b"").await.text();
+        (cookie.clone(), between(&home, "name=csrf value=\"", "\"").unwrap().to_string())
+    }
+
+    pub fn multipart(bnd: &str, fields: &[(&str, &str)], file: Option<(&str, &str, &[u8])>) -> Vec<u8> {
+        let mut mp = Vec::new();
+        for (k, v) in fields { mp.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes()); }
+        if let Some((name, mime, data)) = file {
+            mp.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+            mp.extend_from_slice(data);
+            mp.extend_from_slice(b"\r\n");
+        }
+        mp.extend_from_slice(format!("--{bnd}--\r\n").as_bytes());
+        mp
+    }
+}

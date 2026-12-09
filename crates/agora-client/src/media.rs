@@ -70,7 +70,17 @@ pub fn allowed(url: &str, servers: &[String]) -> bool {
 
 pub async fn fetch(t: &dyn Transport, m: &MediaRef, servers: &[String], iso: &str, max_bytes: usize) -> Result<Vec<u8>, MediaClientError> {
     let mut errs = Vec::new();
-    for u in m.urls.iter().filter(|u| allowed(u, servers)) {
+    // URLs from the post (if on one of the community's servers), then every
+    // community media server by hash (Blossom GET /<sha256>): a blob survives the
+    // loss of the server it was first uploaded to. Bytes are hash-verified below.
+    let mut cands: Vec<String> = m.urls.iter().filter(|u| allowed(u, servers)).cloned().collect();
+    if m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        for s in servers {
+            let u = format!("{}/{}", s.trim_end_matches('/'), m.sha256);
+            if !cands.contains(&u) { cands.push(u); }
+        }
+    }
+    for u in &cands {
         match http::request(t, "GET", u, iso, &[], vec![], max_bytes).await {
             Ok(r) if r.status == 200 => {
                 if hex::encode(Sha256::digest(&r.body)) != m.sha256 { errs.push(format!("{u}: hash mismatch")); continue; }

@@ -4,7 +4,7 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 
 ## Tests: `cargo test --workspace`
 
-76 passed, 0 failed. 3 tests are ignored: the real-Tor test needs a `tor` binary, and two are generators.
+92 passed, 0 failed. 4 tests are ignored: the real-Tor test needs a `tor` binary, and the rest are generators.
 
 | suite | proves |
 |---|---|
@@ -12,9 +12,11 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 | `agora-e2e/tests/tor.rs` (`--ignored`) | Two real Tor onion-service relays. One is killed, and the client fails over over Tor. Passed in 88 s. |
 | `agora-e2e/tests/tor.rs` | The SOCKS layer always sends hostnames (ATYP=DOMAIN). Each persona and the shared fetches use distinct random isolation tokens. When a seized relay is replaced, each persona's events are re-sent only on that persona's own circuit. |
 | `agora-e2e/tests/leak_audit.rs` | The real `agora` binary runs a full session under an LD_PRELOAD shim (`tools/leakcheck`): init, create, post with an image, sync, feed, persona switch, comment, vote, media download. Result: **11 connections, all to the SOCKS port; 0 DNS lookups.** |
+| `agora-e2e/tests/web_ui.rs` | The browser UI end to end: login token, session cookie, Host/CSRF/Origin rejection, CSP and other headers, posting with an image over multipart, serving the sanitized image, comments, votes, saving, moderation, data saver, XSS escaping, no external references. Also checks that media loads by hash from community servers when the post's URL is dead. |
+| `agora-e2e/tests/leak_audit.rs` (UI) | A full `agora ui` session in Tor mode under the LD_PRELOAD shim. Result: **every outbound connection goes to the SOCKS port; 0 DNS lookups.** |
 | `agora-e2e/tests/no_sockets.rs` | Static check: no crate outside `agora-net` opens outbound sockets, resolves names, or depends on an HTTP client. The one allowlisted line is the media sandbox's escape probe, which must be denied. |
 | `agora-relay/tests/redteam_relay.rs` | Relay-side PoW, anti-backdating, rate limits, the duplicate throttle, and the query deadline. |
-| `agora-media` | Metadata removal (EXIF/GPS/XMP/ICC; MP4 udta/meta), sandbox escape attempts killed by seccomp, Landlock enforcement, and hash-list matching. |
+| `agora-media` | Metadata removal (EXIF/GPS/XMP/ICC; MP4 boxes, timestamps, SEI, GPS/telemetry tracks, unreferenced mdat bytes; a real ffmpeg/x264 file still decodes after scrubbing), sandbox escape attempts killed by seccomp, Landlock enforcement, and hash-list matching. |
 
 ## Red team: `cargo run --release -p agora-sim -- 5`
 
@@ -33,7 +35,7 @@ All scenarios pass on all 5 seeds. Summary in THREAT_MODEL.md. Baseline without 
 | links_theme | link sanitizer, theme parser, control stripping, endpoint parser | 2.3M |
 | trust | structure-aware vote graphs → trust and ranking (finite, bounded) | 0.26M |
 | blossom_auth | Authorization header parsing | 16.7M |
-| media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite, check_clean, pHash | 9.1M |
+| media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite (including the SEI and sample-table scrubber), check_clean, pHash | 11.3M |
 
 **0 crashes and 0 panics in product code.** One finding came from the harness itself. A too-naive assertion (`!url.contains("utm_")`) fired on a hostname that happened to contain "utm_". The harness now parses query keys; there was no product bug.
 
@@ -68,3 +70,7 @@ All three were fixed by upgrading to k256 0.14, ed25519-dalek 3 and rusqlite 0.4
 | Hostile relay | PoW demand capped at 24 bits; invalid events mark the relay as misbehaving | client tests |
 
 Residual risks are documented in THREAT_MODEL.md.
+
+## Signed release
+
+`scripts/release.sh` built and signed the release. `agora-release verify dist 91e6fa0d8da2403db8e8615bb8b0a1db107f1ff234c1ec93045d04f1615113d5` reports "OK: signature valid, 4 artifacts verified". The release key fingerprint is in RELEASES.md.

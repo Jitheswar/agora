@@ -99,6 +99,9 @@ fn main() -> anyhow::Result<()> {
             if let Some(l) = listen { cfg.listen = l; }
             if let Some(d) = data_dir { cfg.data_dir = d; }
             if let Some(u) = public_url { cfg.public_url = u; }
+            // Listening elsewhere without a public URL: advertise the listen address
+            // (fine for local use; onion operators set public_url explicitly).
+            else if cfg.public_url == "http://127.0.0.1:7777" && cfg.listen != "127.0.0.1:7777" && !cfg.listen.ends_with(":0") { cfg.public_url = format!("http://{}", cfg.listen); }
             tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(agora_relay::serve(cfg))
         }
         Cmd::Admin { data_dir, op } => admin(data_dir, op),

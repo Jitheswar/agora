@@ -1,0 +1,706 @@
+//! `agora ui`: a local, loopback-only web interface (no JavaScript).
+//!
+//! Security model (see docs/THREAT_MODEL.md, "Local web UI"):
+//! * Listens on 127.0.0.1 only. Every request needs this run's session cookie,
+//!   obtained once through /login?t=<random token> printed on the terminal.
+//! * The Host header must be 127.0.0.1:<port> or localhost:<port>, so DNS-rebinding
+//!   pages can't talk to the UI.
+//! * Every POST needs a CSRF token and a same-origin (or absent) Origin header.
+//! * Strict CSP: no scripts at all; images, media and styles only from this origin;
+//!   forms only to this origin; no framing. Referrer-Policy: no-referrer.
+//! * The browser never touches the network: media is fetched by the client over
+//!   Tor (hash-verified) and served from this origin. External links are shown as
+//!   text to copy into Tor Browser, never as clickable links or embeds.
+use agora_client::links::SafeLink;
+use agora_client::theme::strip_controls;
+use agora_client::Agora;
+use agora_core::rank::Sort;
+use agora_proto::model::{self, Charter, ModActionKind, ModTarget, ReportReason};
+use agora_proto::{EventId, PubKey};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+type F = HashMap<String, String>;
+/// sha256 -> verified blob, plus total bytes held.
+type MediaCache = (HashMap<String, Arc<Vec<u8>>>, usize);
+
+pub struct Ui {
+    a: tokio::sync::Mutex<Agora>,
+    token: String,
+    csrf: String,
+    port: u16,
+    persona: AtomicU32,
+    cache: std::sync::Mutex<MediaCache>,
+}
+
+const MEDIA_CACHE_BYTES: usize = 64 << 20;
+const MAX_UPLOAD: usize = 50 << 20;
+
+fn rand_hex() -> String {
+    let mut b = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
+    hex::encode(b)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// HTML-escape after removing terminal/control characters.
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in strip_controls(s).chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn short(h: &str) -> &str { &h[..10.min(h.len())] }
+
+fn ago(ts: u64) -> String {
+    let d = model::unix_now().saturating_sub(ts);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", d / 60),
+        3600..=86_399 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86_400),
+    }
+}
+
+struct UiErr(StatusCode, String);
+impl<E: std::fmt::Display> From<E> for UiErr {
+    fn from(e: E) -> Self { UiErr(StatusCode::BAD_REQUEST, e.to_string()) }
+}
+impl IntoResponse for UiErr {
+    fn into_response(self) -> Response {
+        (self.0, Html(shell("Error", "", &format!("<div class=card><h2>Something went wrong</h2><p class=err>{}</p><p><a href=\"/\">Home</a></p></div>", esc(&self.1))))).into_response()
+    }
+}
+type R = Result<Response, UiErr>;
+fn bad(s: &str) -> UiErr { UiErr(StatusCode::BAD_REQUEST, s.into()) }
+
+fn eid(s: &str) -> Result<EventId, UiErr> { EventId::from_hex(s).ok_or_else(|| UiErr(StatusCode::NOT_FOUND, "bad id".into())) }
+fn field<'a>(f: &'a F, k: &str) -> &'a str { f.get(k).map(String::as_str).unwrap_or("") }
+
+/// Only same-site relative redirects (no "//host" or scheme).
+fn back(f: &F) -> Redirect {
+    let b = field(f, "back");
+    if b.starts_with('/') && !b.starts_with("//") && !b.contains('\\') && !b.chars().any(|c| c.is_control()) { Redirect::to(b) } else { Redirect::to("/") }
+}
+
+fn shell(title: &str, nav: &str, body: &str) -> String {
+    format!(concat!("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">",
+        "<meta name=referrer content=no-referrer><title>{} · Agora</title><link rel=stylesheet href=\"/style.css\"></head><body>",
+        "<header><a class=brand href=\"/\">agora</a>{}</header><main>{}</main></body></html>"), esc(title), nav, body)
+}
+
+impl Ui {
+    fn csrf(&self) -> String { format!("<input type=hidden name=csrf value=\"{}\">", self.csrf) }
+
+    /// A one-button form posting to 'action' with hidden fields.
+    fn button(&self, action: &str, fields: &[(&str, &str)], label: &str, class: &str) -> String {
+        let mut s = format!("<form class=inline method=post action=\"{action}\">{}", self.csrf());
+        for (k, v) in fields { s.push_str(&format!("<input type=hidden name=\"{k}\" value=\"{}\">", esc(v))); }
+        s.push_str(&format!("<button class=\"{class}\">{label}</button></form>"));
+        s
+    }
+
+    async fn page(&self, title: &str, body: String) -> Response {
+        let a = self.a.lock().await;
+        let cur = self.persona.load(Ordering::Relaxed);
+        let mut opts = String::new();
+        for p in a.personas() {
+            opts.push_str(&format!("<option value={}{}>{} ({})</option>", p.index, if p.index == cur { " selected" } else { "" }, esc(&p.label), short(&p.pubkey.to_hex())));
+        }
+        let pending = a.outbox_len();
+        drop(a);
+        let nav = format!(concat!("<nav><a href=\"/\">Communities</a><a href=\"/saved\">Saved</a><a href=\"/settings\">Settings</a>",
+            "<form class=inline method=post action=\"/persona\">{}<input type=hidden name=back value=\"/\"><select name=persona aria-label=persona>{}</select><button>use</button></form>",
+            "<form class=inline method=post action=\"/sync\">{}<input type=hidden name=back value=\"/\"><button title=\"fetch new posts over Tor\">sync</button></form>{}</nav>"),
+            self.csrf(), opts, self.csrf(), if pending > 0 { format!("<span class=warn>{pending} unsent</span>") } else { String::new() });
+        Html(shell(title, &nav, &body)).into_response()
+    }
+
+    fn me(&self) -> u32 { self.persona.load(Ordering::Relaxed) }
+}
+
+pub fn router(ui: Arc<Ui>) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route("/style.css", get(css))
+        .route("/login", get(login))
+        .route("/c/:id", get(community))
+        .route("/c/:id/modlog", get(modlog))
+        .route("/c/:id/queue", get(queue))
+        .route("/c/:id/appeals", get(appeals))
+        .route("/p/:id", get(show_post))
+        .route("/m/:post/:idx", get(media))
+        .route("/saved", get(saved))
+        .route("/settings", get(settings))
+        .route("/join", post(join))
+        .route("/create", post(create))
+        .route("/post", post(new_post).layer(DefaultBodyLimit::max(MAX_UPLOAD + (1 << 20))))
+        .route("/comment", post(comment))
+        .route("/vote", post(vote))
+        .route("/save", post(save))
+        .route("/unsave", post(unsave))
+        .route("/repost", post(repost))
+        .route("/report", post(report))
+        .route("/delete", post(delete))
+        .route("/mod", post(moderate))
+        .route("/appeal", post(appeal))
+        .route("/sync", post(sync))
+        .route("/persona", post(persona))
+        .route("/persona/new", post(persona_new))
+        .route("/settings", post(settings_save))
+        .layer(middleware::from_fn_with_state(ui.clone(), guard))
+        .with_state(ui)
+}
+
+/// Host check, session cookie, CSRF origin check, and security headers on every response.
+async fn guard(State(ui): State<Arc<Ui>>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let p = ui.port;
+    if host != format!("127.0.0.1:{p}") && host != format!("localhost:{p}") {
+        return (StatusCode::FORBIDDEN, "bad host").into_response();
+    }
+    let path = req.uri().path().to_string();
+    if path != "/login" && path != "/style.css" {
+        let cookie_name = format!("agora_{p}=");
+        let ok = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).map(str::trim)
+            .any(|c| c.strip_prefix(&cookie_name).is_some_and(|t| ct_eq(t, &ui.token)));
+        if !ok { return (StatusCode::UNAUTHORIZED, "open the login link printed by 'agora ui'").into_response(); }
+    }
+    if req.method() == Method::POST {
+        if let Some(o) = h.get(header::ORIGIN) {
+            let o = o.to_str().unwrap_or("");
+            if o != format!("http://127.0.0.1:{p}") && o != format!("http://localhost:{p}") { return (StatusCode::FORBIDDEN, "cross-origin request").into_response(); }
+        }
+        // Urlencoded forms are CSRF-checked here; multipart (uploads) in its handler.
+        let is_form = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
+        if is_form {
+            let (parts, body) = req.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response() };
+            let f: F = serde_urlencoded::from_bytes(&bytes).unwrap_or_default();
+            if !ct_eq(field(&f, "csrf"), &ui.csrf) { return (StatusCode::FORBIDDEN, "missing or bad CSRF token").into_response(); }
+            let req = Request::from_parts(parts, Body::from(bytes));
+            return harden(next.run(req).await);
+        } else if !h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("multipart/form-data")) {
+            return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "bad form").into_response();
+        }
+    }
+    harden(next.run(req).await)
+}
+
+fn harden(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    let set = |h: &mut HeaderMap, k: header::HeaderName, v: &'static str| { if !h.contains_key(&k) { h.insert(k, HeaderValue::from_static(v)); } };
+    set(h, header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(h, header::REFERRER_POLICY, "no-referrer");
+    set(h, header::X_FRAME_OPTIONS, "DENY");
+    set(h, header::CACHE_CONTROL, "no-store");
+    set(h, header::HeaderName::from_static("cross-origin-resource-policy"), "same-origin");
+    set(h, header::HeaderName::from_static("cross-origin-opener-policy"), "same-origin");
+    set(h, header::HeaderName::from_static("permissions-policy"), "camera=(), microphone=(), geolocation=(), interest-cohort=()");
+    r
+}
+
+async fn css() -> Response { ([(header::CONTENT_TYPE, "text/css")], CSS).into_response() }
+
+async fn login(State(ui): State<Arc<Ui>>, Query(q): Query<F>) -> Response {
+    if !ct_eq(field(&q, "t"), &ui.token) { return (StatusCode::FORBIDDEN, "bad login token").into_response(); }
+    let cookie = format!("agora_{}={}; HttpOnly; SameSite=Strict; Path=/", ui.port, ui.token);
+    let next = q.get("next").map(String::as_str).filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && !n.chars().any(|c| c.is_control())).unwrap_or("/");
+    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, next.to_string())]).into_response()
+}
+
+// ------------------------------------------------------------------ pages
+
+async fn home(State(ui): State<Arc<Ui>>) -> R {
+    let a = ui.a.lock().await;
+    let mut b = String::from("<div class=card><h2>Your communities</h2>");
+    let cs = a.joined_communities();
+    if cs.is_empty() { b.push_str("<p class=muted>You haven't joined any communities yet. Join one below with the id and server address someone shared with you, or start your own.</p>"); }
+    b.push_str("<ul class=list>");
+    for (c, n) in cs { b.push_str(&format!("<li><a href=\"/c/{c}\">{}</a> <span class=muted>{}</span></li>", esc(&n), short(&c.to_hex()))); }
+    b.push_str("</ul></div>");
+    drop(a);
+    b.push_str(&format!(concat!("<div class=card><h3>Join a community</h3><form method=post action=\"/join\">{}",
+        "<label>Community id<input name=id required pattern=\"[0-9a-f]{{64}}\" placeholder=\"64 hex characters\"></label>",
+        "<label>Server address<input name=relay required placeholder=\"ws://….onion\"></label><button>Join</button></form></div>",
+        "<details class=card><summary>Start a new community</summary><form method=post action=\"/create\">{}",
+        "<label>Name<input name=name required maxlength=80></label><label>About<textarea name=about rows=2></textarea></label>",
+        "<label>Rules<textarea name=rules rows=3></textarea></label>",
+        "<label>Servers (one per line)<textarea name=relays rows=2 required placeholder=\"ws://….onion\"></textarea></label>",
+        "<label>Media servers (one per line)<textarea name=media rows=2 placeholder=\"http://….onion\"></textarea></label>",
+        "<button>Create</button></form></details>"), ui.csrf(), ui.csrf()));
+    Ok(ui.page("Communities", b).await)
+}
+
+fn parse_sort(s: &str) -> Sort { s.parse().unwrap_or(Sort::Hot) }
+
+fn link_html(l: &SafeLink) -> String {
+    format!("<div class=link>🔗 <code>{}</code>{}<br><span class=muted>Not opened automatically. Copy it into Tor Browser if you trust <b>{}</b>.</span></div>",
+        esc(&l.url), if l.suspicious { " <span class=warn>lookalike or raw-IP host!</span>" } else { "" }, esc(&l.host))
+}
+
+async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): Query<F>) -> R {
+    let c = eid(&id)?;
+    let sort_s = q.get("sort").cloned().unwrap_or_else(|| "hot".into());
+    let sort = parse_sort(&sort_s);
+    let mut a = ui.a.lock().await;
+    let st = a.community_state(&c)?;
+    let items = a.feed(&c, sort, 50)?;
+    let data_saver = a.store.data.settings.data_saver;
+    drop(a);
+    let here = format!("/c/{c}?sort={}", esc(&sort_s));
+    let mut b = format!("<div class=card><h1>{}</h1><p>{}</p><details><summary>Rules &amp; moderators</summary><pre>{}</pre><p class=muted>{} moderators, {} needed to change the charter · <a href=\"/c/{c}/modlog\">public mod log</a> · <a href=\"/c/{c}/queue\">report queue</a> · <a href=\"/c/{c}/appeals\">appeals</a></p></details></div>",
+        esc(&st.charter.name), esc(&st.charter.about), esc(&st.charter.rules), st.charter.mods.len(), st.charter.threshold);
+    b.push_str("<div class=tabs>");
+    for s in ["hot", "best", "top", "rising", "new"] {
+        b.push_str(&format!("<a class=\"{}\" href=\"/c/{c}?sort={s}\">{s}</a>", if s == sort_s { "on" } else { "" }));
+    }
+    b.push_str("</div>");
+    if items.is_empty() { b.push_str("<div class=card><p class=muted>No posts yet. Press <b>sync</b> to fetch, or write the first one below.</p></div>"); }
+    for (n, f) in items.iter().enumerate() {
+        let pid = f.post.id.to_hex();
+        let thumb = match f.post.media.iter().position(|m| m.mime.starts_with("image/")) {
+            Some(i) if !data_saver && !f.removed => format!("<a href=\"/p/{pid}\"><img class=thumb alt=\"\"{} src=\"/m/{pid}/{i}\"></a>", if n < 6 { "" } else { " loading=lazy" }),
+            _ => String::new(),
+        };
+        let mut meta = format!("{} · {} comments", ago(f.post.created_at), f.comments);
+        if let Some((_, _, from)) = f.via { meta.push_str(&format!(" · crossposted from {}", short(&from.to_hex()))); }
+        if !f.post.media.is_empty() { meta.push_str(&format!(" · {} {}", f.post.media.len(), if data_saver { "media (data saver)" } else { "media" })); }
+        if let Some(l) = &f.link { meta.push_str(&format!(" · {}{}", esc(&l.host), if l.suspicious { " ⚠" } else { "" })); }
+        b.push_str(&format!("<article class=\"item{}\"><div class=votes>{}<span class=score>{:.0}</span>{}</div>{thumb}<div><a class=title href=\"/p/{pid}\">{}</a>{}{}<div class=muted>{meta}</div></div></article>",
+            if f.removed { " removed" } else { "" },
+            ui.button("/vote", &[("target", &pid), ("dir", "1"), ("back", &here)], "▲", "up"), f.score,
+            ui.button("/vote", &[("target", &pid), ("dir", "-1"), ("back", &here)], "▼", "down"),
+            esc(&f.post.title), if f.removed { " <span class=warn>[removed]</span>" } else { "" }, if f.saved { " <span class=muted>★ saved</span>" } else { "" }));
+    }
+    b.push_str(&format!(concat!("<details class=card><summary>New post</summary><form method=post action=\"/post\" enctype=\"multipart/form-data\">{}",
+        "<input type=hidden name=community value=\"{}\"><label>Title<input name=title required maxlength=300></label>",
+        "<label>Text<textarea name=body rows=5></textarea></label><label>Link (optional)<input name=link placeholder=\"https://…\"></label>",
+        "<label>Images / GIF / MP4 video (optional; location and camera data are removed before upload)<input type=file name=image multiple accept=\"image/png,image/jpeg,image/gif,image/webp,video/mp4\"></label>",
+        "<button>Post</button></form></details>"), ui.csrf(), c));
+    Ok(ui.page(&st.charter.name, b).await)
+}
+
+async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
+    let pid = eid(&id)?;
+    let a = ui.a.lock().await;
+    let ev = a.store.get(&pid).ok_or_else(|| UiErr(StatusCode::NOT_FOUND, "post not found (sync first?)".into()))?.ev.clone();
+    let p = model::parse_post(&ev)?;
+    let c = p.community;
+    let st = a.community_state(&c)?;
+    let (_, ms) = a.moderation(&c)?;
+    let thread = a.thread(&pid)?;
+    let mine: Vec<PubKey> = a.personas().iter().map(|x| x.pubkey).collect();
+    let me_pk = a.personas().into_iter().find(|x| x.index == ui.me()).map(|x| x.pubkey);
+    let is_mod = me_pk.is_some_and(|k| st.charter.mods.contains(&k));
+    let saved = a.store.data.saved.iter().any(|s| s.0 == pid);
+    let data_saver = a.store.data.settings.data_saver;
+    let joined = a.joined_communities();
+    let show_removed = a.store.data.settings.show_removed;
+    drop(a);
+    let here = format!("/p/{pid}");
+    let removed = ms.is_hidden(&pid, &p.author);
+    let hex = pid.to_hex();
+    let mut b = format!("<div class=card><p class=muted><a href=\"/c/{c}\">{}</a> · by {}{} · {}</p><h1>{}</h1>",
+        esc(&st.charter.name), short(&p.author.to_hex()), if mine.contains(&p.author) { " (you)" } else { "" }, ago(p.created_at), esc(&p.title));
+    if removed { b.push_str("<p class=warn>Removed by the moderators. See the mod log; the author can appeal.</p>"); }
+    if !removed || show_removed {
+        if let Some(l) = p.link.as_deref().and_then(agora_client::links::sanitize) { b.push_str(&link_html(&l)); }
+        for (i, m) in p.media.iter().enumerate() {
+            let src = format!("/m/{hex}/{i}");
+            if data_saver {
+                b.push_str(&format!("<p><a class=btn href=\"{src}?load=1\">Load {} ({} KB) — data saver is on</a></p>", esc(&m.mime), m.size / 1024));
+            } else if m.mime == "video/mp4" {
+                b.push_str(&format!("<video controls preload=none src=\"{src}\"></video>"));
+            } else if m.mime.starts_with("image/") {
+                let dim = m.dim.map(|(w, h)| format!(" width={w} height={h}")).unwrap_or_default();
+                b.push_str(&format!("<img alt=\"\" src=\"{src}\"{dim}>"));
+            }
+        }
+        b.push_str(&format!("<div class=body>{}</div>", esc(&p.body).replace('\n', "<br>")));
+    }
+    // actions
+    b.push_str("<div class=actions>");
+    b.push_str(&ui.button("/vote", &[("target", &hex), ("dir", "1"), ("back", &here)], "▲ upvote", "up"));
+    b.push_str(&ui.button("/vote", &[("target", &hex), ("dir", "-1"), ("back", &here)], "▼ downvote", "down"));
+    b.push_str(&if saved { ui.button("/unsave", &[("id", &hex), ("back", &here)], "★ unsave", "") } else { ui.button("/save", &[("id", &hex), ("back", &here)], "☆ save", "") });
+    if me_pk == Some(p.author) { b.push_str(&ui.button("/delete", &[("id", &hex), ("back", &format!("/c/{c}"))], "delete", "danger")); }
+    b.push_str("</div>");
+    let mut opts = String::new();
+    for (jc, n) in &joined { opts.push_str(&format!("<option value=\"{jc}\"{}>{}</option>", if *jc == c { " selected" } else { "" }, esc(n))); }
+    b.push_str(&format!("<details><summary>Repost / crosspost</summary><form method=post action=\"/repost\">{}<input type=hidden name=id value=\"{hex}\"><input type=hidden name=back value=\"{here}\"><select name=to>{opts}</select><button>Repost</button></form></details>", ui.csrf()));
+    b.push_str(&report_form(&ui, &hex, &here));
+    if is_mod {
+        b.push_str("<div class=modbar>moderator: ");
+        let (act, lbl) = if removed { ("reinstate", "reinstate post") } else { ("remove", "remove post") };
+        b.push_str(&ui.button("/mod", &[("community", &c.to_hex()), ("action", act), ("target", &hex), ("back", &here)], lbl, "danger"));
+        let banned = ms.banned.contains(&p.author);
+        b.push_str(&ui.button("/mod", &[("community", &c.to_hex()), ("action", if banned { "unban" } else { "ban" }), ("target", &p.author.to_hex()), ("back", &here)], if banned { "unban author" } else { "ban author" }, "danger"));
+        b.push_str("</div>");
+    }
+    b.push_str("</div>");
+    b.push_str(&format!("<div class=card><form method=post action=\"/comment\">{}<input type=hidden name=parent value=\"{hex}\"><input type=hidden name=back value=\"{here}\"><label>Add a comment<textarea name=body rows=3 required></textarea></label><button>Comment</button></form></div>", ui.csrf()));
+    b.push_str("<div class=card>");
+    if thread.is_empty() { b.push_str("<p class=muted>No comments yet.</p>"); }
+    for n in &thread {
+        let nid = n.id.to_hex();
+        b.push_str(&format!("<div class=\"comment d{}{}\"><div class=muted>{}{} · {} · {:+.1}</div><div>{}</div><div class=actions>{}{}<details><summary>reply</summary><form method=post action=\"/comment\">{}<input type=hidden name=parent value=\"{nid}\"><input type=hidden name=back value=\"{here}\"><textarea name=body rows=2 required></textarea><button>Reply</button></form></details>{}{}</div></div>",
+            n.depth.min(8), if n.removed { " removed" } else { "" }, short(&n.author.to_hex()), if mine.contains(&n.author) { " (you)" } else { "" }, ago(n.created_at), n.score, esc(&n.body).replace('\n', "<br>"),
+            ui.button("/vote", &[("target", &nid), ("dir", "1"), ("back", &here)], "▲", "up"),
+            ui.button("/vote", &[("target", &nid), ("dir", "-1"), ("back", &here)], "▼", "down"),
+            ui.csrf(),
+            if is_mod { ui.button("/mod", &[("community", &c.to_hex()), ("action", if n.removed { "reinstate" } else { "remove" }), ("target", &nid), ("back", &here)], if n.removed { "reinstate" } else { "remove" }, "danger") } else { String::new() },
+            if me_pk == Some(n.author) { ui.button("/delete", &[("id", &nid), ("back", &here)], "delete", "danger") } else { String::new() }));
+    }
+    b.push_str("</div>");
+    Ok(ui.page(&p.title, b).await)
+}
+
+fn report_form(ui: &Ui, target: &str, here: &str) -> String {
+    format!(concat!("<details><summary>Report</summary><form method=post action=\"/report\">{}<input type=hidden name=id value=\"{}\"><input type=hidden name=back value=\"{}\">",
+        "<select name=reason><option>spam</option><option>illegal</option><option>harassment</option><option>offtopic</option><option>other</option></select>",
+        "<input name=text placeholder=\"details (optional)\"><button>Send report</button></form><p class=muted>Reports cost a little proof-of-work and are weighed by trust, so floods don't work.</p></details>"),
+        ui.csrf(), target, here)
+}
+
+async fn media(State(ui): State<Arc<Ui>>, Path((post, idx)): Path<(String, usize)>, Query(q): Query<F>) -> R {
+    let pid = eid(&post)?;
+    let a = ui.a.lock().await;
+    let ev = a.store.get(&pid).ok_or_else(|| bad("unknown post"))?.ev.clone();
+    let p = model::parse_post(&ev)?;
+    let m = p.media.get(idx).ok_or_else(|| bad("no such media"))?.clone();
+    let cached = ui.cache.lock().unwrap_or_else(|e| e.into_inner()).0.get(&m.sha256).cloned();
+    let bytes = match cached {
+        Some(b) => b,
+        None => {
+            let b = if q.get("load").is_some_and(|v| v == "1") { a.fetch_media_now(&p.community, &m).await? } else { a.fetch_media(&p.community, &m).await? };
+            let b = Arc::new(b);
+            let mut c = ui.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.1 + b.len() > MEDIA_CACHE_BYTES { c.0.clear(); c.1 = 0; }
+            if b.len() <= MEDIA_CACHE_BYTES { c.1 += b.len(); c.0.insert(m.sha256.clone(), b.clone()); }
+            b
+        }
+    };
+    drop(a);
+    let allowed = ["image/png", "image/jpeg", "image/gif", "image/webp", "video/mp4"];
+    let ct = if allowed.contains(&m.mime.as_str()) { m.mime.clone() } else { "application/octet-stream".into() };
+    let mut r = Response::new(Body::from(bytes.as_ref().clone()));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&ct).map_err(|_| bad("mime"))?);
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    if ct == "application/octet-stream" { h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment")); }
+    Ok(r)
+}
+
+async fn modlog(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
+    let c = eid(&id)?;
+    let a = ui.a.lock().await;
+    let st = a.community_state(&c)?;
+    let log = a.modlog(&c)?;
+    let mine: Vec<PubKey> = a.personas().iter().map(|x| x.pubkey).collect();
+    let author_of = |e: &EventId| a.store.get(e).map(|x| x.ev.pubkey);
+    let mut b = format!("<div class=card><h2>Mod log · <a href=\"/c/{c}\">{}</a></h2><p class=muted>Every moderator action is signed and public. “Countered” actions were overruled by another moderator; actions by removed moderators no longer count.</p><table><tr><th>when</th><th>action</th><th>target</th><th>moderator</th><th>status</th><th>reason</th><th></th></tr>", esc(&st.charter.name));
+    for e in log.iter().rev() {
+        let (t, affected) = match e.action.target { ModTarget::Event(x) => (format!("<a href=\"/p/{x}\">{}</a>", short(&x.to_hex())), author_of(&x)), ModTarget::Key(k) => (format!("user {}", short(&k.to_hex())), Some(k)) };
+        let appeal = if affected.is_some_and(|k| mine.contains(&k)) && matches!(e.action.action, ModActionKind::Remove | ModActionKind::Ban) {
+            format!("<details><summary>appeal</summary><form method=post action=\"/appeal\">{}<input type=hidden name=community value=\"{c}\"><input type=hidden name=action value=\"{}\"><input type=hidden name=back value=\"/c/{c}/modlog\"><textarea name=text rows=2 required></textarea><button>Send appeal</button></form></details>", ui.csrf(), e.action.id)
+        } else { String::new() };
+        b.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{t}</td><td>{}</td><td>{:?}</td><td>{}</td><td>{appeal}</td></tr>", ago(e.action.created_at), e.action.action.as_str(), short(&e.action.moderator.to_hex()), e.status, esc(&e.action.reason)));
+    }
+    b.push_str("</table></div>");
+    drop(a);
+    Ok(ui.page("Mod log", b).await)
+}
+
+async fn queue(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
+    let c = eid(&id)?;
+    let a = ui.a.lock().await;
+    let groups = a.mod_queue(&c)?;
+    drop(a);
+    let mut b = String::from("<div class=card><h2>Report queue</h2><p class=muted>Ordered by trust-weighted, cluster-dampened weight: a thousand bot reports count as at most one voice.</p><table><tr><th>weight</th><th>target</th><th>reports</th><th>voices</th><th>reasons</th></tr>");
+    for g in groups {
+        b.push_str(&format!("<tr><td>{:.2}</td><td><a href=\"/p/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>", g.weight, g.target, short(&g.target.to_hex()), g.raw, g.voices,
+            esc(&g.reasons.iter().map(|r| format!("{}:{}", r.0.as_str(), r.1)).collect::<Vec<_>>().join(" "))));
+    }
+    b.push_str(&format!("</table><p><a href=\"/c/{c}\">back</a></p></div>"));
+    Ok(ui.page("Report queue", b).await)
+}
+
+async fn appeals(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
+    let c = eid(&id)?;
+    let a = ui.a.lock().await;
+    let st = a.community_state(&c)?;
+    let views = a.appeals(&c)?;
+    let log = a.modlog(&c)?;
+    let me_pk = a.personas().into_iter().find(|x| x.index == ui.me()).map(|x| x.pubkey);
+    drop(a);
+    let is_mod = me_pk.is_some_and(|k| st.charter.mods.contains(&k));
+    let mut b = String::from("<div class=card><h2>Appeals</h2><table><tr><th>appeal</th><th>status</th><th>text</th><th></th></tr>");
+    for v in views {
+        let grant = if is_mod && matches!(v.status, agora_core::governance::AppealStatus::Pending) {
+            log.iter().find(|e| e.action.id == v.appeal.action).map(|e| {
+                let (act, target) = match e.action.target { ModTarget::Event(x) => ("reinstate", x.to_hex()), ModTarget::Key(k) => ("unban", k.to_hex()) };
+                ui.button("/mod", &[("community", &c.to_hex()), ("action", act), ("target", &target), ("appeal", &v.appeal.id.to_hex()), ("back", &format!("/c/{c}/appeals"))], "grant", "")
+            }).unwrap_or_default()
+        } else { String::new() };
+        b.push_str(&format!("<tr><td>{}</td><td>{:?}</td><td>{}</td><td>{grant}</td></tr>", short(&v.appeal.id.to_hex()), v.status, esc(&v.appeal.text)));
+    }
+    b.push_str(&format!("</table><p><a href=\"/c/{c}\">back</a></p></div>"));
+    Ok(ui.page("Appeals", b).await)
+}
+
+async fn saved(State(ui): State<Arc<Ui>>) -> R {
+    let a = ui.a.lock().await;
+    let posts = a.saved_posts();
+    drop(a);
+    let mut b = String::from("<div class=card><h2>Saved posts</h2><p class=muted>Saved posts are private: they live only in your encrypted store and are never sent anywhere.</p><ul class=list>");
+    if posts.is_empty() { b.push_str("<li class=muted>Nothing saved yet.</li>"); }
+    for p in posts {
+        b.push_str(&format!("<li><a href=\"/p/{}\">{}</a> {}</li>", p.id, esc(&p.title), ui.button("/unsave", &[("id", &p.id.to_hex()), ("back", "/saved")], "unsave", "")));
+    }
+    b.push_str("</ul></div>");
+    Ok(ui.page("Saved", b).await)
+}
+
+async fn settings(State(ui): State<Arc<Ui>>) -> R {
+    let a = ui.a.lock().await;
+    let s = a.store.data.settings.clone();
+    let personas = a.personas();
+    drop(a);
+    let chk = |b: bool| if b { " checked" } else { "" };
+    let mut b = format!(concat!("<div class=card><h2>Settings</h2><form method=post action=\"/settings\">{}",
+        "<label class=row><input type=checkbox name=data_saver value=1{}> Data saver: don't load images or video unless I tap them</label>",
+        "<label class=row><input type=checkbox name=show_removed value=1{}> Show text of removed posts (marked as removed)</label>",
+        "<label>Wait before a different persona posts (seconds, randomized; makes your personas harder to link)<input type=number min=0 max=3600 name=persona_switch_secs value={}></label>",
+        "<label>Feed rules (one per line, e.g. <code>hide if title contains \"spoiler\"</code>, <code>boost 2 if has_media</code>)<textarea name=rules rows=4>{}</textarea></label>",
+        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, esc(&s.rules));
+    b.push_str("<div class=card><h2>Personas</h2><p class=muted>Each persona has its own key and its own Tor circuits. Nobody can tell two personas belong to the same person.</p><ul class=list>");
+    for p in personas { b.push_str(&format!("<li>#{} {} <code>{}</code></li>", p.index, esc(&p.label), p.pubkey)); }
+    b.push_str(&format!("</ul><form method=post action=\"/persona/new\">{}<label>New persona name (only you see this)<input name=label required maxlength=40></label><button>Create persona</button></form></div>", ui.csrf()));
+    Ok(ui.page("Settings", b).await)
+}
+
+// ------------------------------------------------------------------ actions
+
+async fn join(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let c = eid(field(&f, "id").trim())?;
+    let relay = field(&f, "relay").trim().to_string();
+    ui.a.lock().await.join(c, vec![relay]).await?;
+    Ok(Redirect::to(&format!("/c/{c}")).into_response())
+}
+
+fn lines(s: &str) -> Vec<String> { s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect() }
+
+async fn create(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let mut a = ui.a.lock().await;
+    let me = ui.me();
+    let mods = vec![a.keys(me)?.public()];
+    let ch = Charter { name: field(&f, "name").trim().into(), about: field(&f, "about").into(), rules: field(&f, "rules").into(), mods, threshold: 1, relays: lines(field(&f, "relays")), media: lines(field(&f, "media")) };
+    if ch.relays.is_empty() { return Err(bad("at least one server is required")); }
+    let c = a.create_community(me, ch).await?;
+    a.save()?;
+    Ok(Redirect::to(&format!("/c/{c}")).into_response())
+}
+
+async fn new_post(State(ui): State<Arc<Ui>>, mut mp: Multipart) -> R {
+    let mut f = F::new();
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    while let Some(field) = mp.next_field().await? {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "image" {
+            let data = field.bytes().await?;
+            if data.is_empty() { continue; }
+            total += data.len();
+            if total > MAX_UPLOAD || files.len() >= 8 { return Err(bad("attachments too large")); }
+            files.push(data.to_vec());
+        } else {
+            let t = field.text().await?;
+            if t.len() > 64 * 1024 { return Err(bad("field too large")); }
+            f.insert(name, t);
+        }
+    }
+    if !ct_eq(field(&f, "csrf"), &ui.csrf) { return Err(UiErr(StatusCode::FORBIDDEN, "missing or bad CSRF token".into())); }
+    let c = eid(field(&f, "community"))?;
+    let title = field(&f, "title").trim();
+    if title.is_empty() { return Err(bad("a title is required")); }
+    let link = Some(field(&f, "link").trim()).filter(|l| !l.is_empty());
+    let mut a = ui.a.lock().await;
+    let r = a.post(ui.me(), c, title, field(&f, "body"), link, &files).await?;
+    a.save()?;
+    Ok(Redirect::to(&format!("/p/{}", r.event.id)).into_response())
+}
+
+async fn comment(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let p = eid(field(&f, "parent"))?;
+    let body = field(&f, "body").trim();
+    if body.is_empty() { return Err(bad("empty comment")); }
+    let mut a = ui.a.lock().await;
+    a.comment(ui.me(), p, body).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn vote(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let t = eid(field(&f, "target"))?;
+    let dir: i8 = match field(&f, "dir") { "1" => 1, "-1" => -1, _ => 0 };
+    let mut a = ui.a.lock().await;
+    a.vote(ui.me(), t, dir).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.a.lock().await.save_post(eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
+async fn unsave(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.a.lock().await.unsave_post(&eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
+
+async fn repost(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let (p, to) = (eid(field(&f, "id"))?, eid(field(&f, "to"))?);
+    let mut a = ui.a.lock().await;
+    a.repost(ui.me(), p, to).await?;
+    a.save()?;
+    Ok(Redirect::to(&format!("/c/{to}?sort=new")).into_response())
+}
+
+async fn report(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let t = eid(field(&f, "id"))?;
+    let reason = ReportReason::parse(field(&f, "reason")).ok_or_else(|| bad("bad reason"))?;
+    let mut a = ui.a.lock().await;
+    a.report(ui.me(), t, reason, field(&f, "text")).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn delete(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let t = eid(field(&f, "id"))?;
+    let mut a = ui.a.lock().await;
+    a.delete(ui.me(), t).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn moderate(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let c = eid(field(&f, "community"))?;
+    let action = ModActionKind::parse(field(&f, "action")).ok_or_else(|| bad("bad action"))?;
+    let target = match action {
+        ModActionKind::Remove | ModActionKind::Reinstate => ModTarget::Event(eid(field(&f, "target"))?),
+        ModActionKind::Ban | ModActionKind::Unban => ModTarget::Key(PubKey::from_hex(field(&f, "target")).ok_or_else(|| bad("bad key"))?),
+    };
+    let appeal = match field(&f, "appeal") { "" => None, s => Some(eid(s)?) };
+    let mut a = ui.a.lock().await;
+    a.mod_action(ui.me(), c, action, target, field(&f, "reason"), appeal).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn appeal(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let (c, act) = (eid(field(&f, "community"))?, eid(field(&f, "action"))?);
+    let mut a = ui.a.lock().await;
+    a.appeal(ui.me(), c, act, field(&f, "text")).await?;
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn sync(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let mut a = ui.a.lock().await;
+    a.flush_outbox().await?;
+    for (c, _) in a.joined_communities() { a.sync(&c).await?; }
+    a.save()?;
+    Ok(back(&f).into_response())
+}
+
+async fn persona(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let i: u32 = field(&f, "persona").parse().map_err(|_| bad("bad persona"))?;
+    if !ui.a.lock().await.personas().iter().any(|p| p.index == i) { return Err(bad("no such persona")); }
+    ui.persona.store(i, Ordering::Relaxed);
+    Ok(back(&f).into_response())
+}
+
+async fn persona_new(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let mut a = ui.a.lock().await;
+    let p = a.new_persona(field(&f, "label").trim())?;
+    a.save()?;
+    ui.persona.store(p.index, Ordering::Relaxed);
+    Ok(Redirect::to("/settings").into_response())
+}
+
+async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let mut a = ui.a.lock().await;
+    a.set_rules(field(&f, "rules"))?;
+    a.store.data.settings.data_saver = field(&f, "data_saver") == "1";
+    a.store.data.settings.show_removed = field(&f, "show_removed") == "1";
+    if let Ok(s) = field(&f, "persona_switch_secs").parse::<u64>() { a.store.data.settings.persona_switch_secs = s.min(3600); }
+    a.save()?;
+    Ok(Redirect::to("/settings").into_response())
+}
+
+/// Serve the UI until Ctrl-C. Prints the one-time login URL.
+pub async fn serve(a: Agora, port: u16, persona: u32) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let port = listener.local_addr()?.port();
+    let ui = Arc::new(Ui { a: tokio::sync::Mutex::new(a), token: rand_hex(), csrf: rand_hex(), port, persona: AtomicU32::new(persona), cache: Default::default() });
+    println!("Agora is running. Open this link in your browser (it works only on this computer):\n  http://127.0.0.1:{port}/login?t={}", ui.token);
+    println!("Press Ctrl-C to stop.");
+    use std::io::Write as _;
+    std::io::stdout().flush()?;
+    let app = router(ui.clone());
+    axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    ui.a.lock().await.save()?;
+    Ok(())
+}
+
+const CSS: &str = r#"
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1c1e21;--muted:#6b7280;--accent:#3b5bdb;--up:#e8590c;--down:#5c7cfa;--warn:#c92a2a;--line:#e5e7eb}
+@media (prefers-color-scheme:dark){:root{--bg:#121417;--card:#1b1e23;--fg:#e6e8eb;--muted:#9aa1ab;--accent:#91a7ff;--line:#2b3037}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;padding:.5rem 1rem;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0}
+.brand{font-weight:800;font-size:1.2rem;color:var(--accent);text-decoration:none;margin-right:1rem}
+nav{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center}nav a{color:var(--fg);text-decoration:none}
+main{max-width:860px;margin:0 auto;padding:1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem;margin-bottom:1rem}
+h1{font-size:1.4rem;margin:.2rem 0 .6rem}h2{font-size:1.15rem;margin-top:0}
+a{color:var(--accent)}.muted{color:var(--muted);font-size:.9rem}.warn{color:var(--warn)}.err{color:var(--warn);font-weight:600}
+label{display:block;margin:.5rem 0}label.row{display:flex;gap:.5rem;align-items:center}
+input,textarea,select{width:100%;padding:.5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
+input[type=checkbox]{width:auto}select{width:auto}
+button,.btn{padding:.4rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer;font:inherit;text-decoration:none;display:inline-block}
+button:hover{border-color:var(--accent)}button.up{color:var(--up)}button.down{color:var(--down)}button.danger{color:var(--warn)}
+form.inline{display:inline}nav form.inline select{padding:.25rem}
+.tabs{display:flex;gap:.25rem;margin-bottom:1rem;overflow-x:auto}.tabs a{padding:.35rem .8rem;border-radius:999px;text-decoration:none;color:var(--fg);background:var(--card);border:1px solid var(--line)}.tabs a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.item{display:flex;gap:.75rem;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.6rem .8rem;margin-bottom:.5rem}
+.item.removed{opacity:.6}.votes{display:flex;flex-direction:column;align-items:center;min-width:2.5rem}.votes button{border:none;padding:0 .3rem;background:none}
+.thumb{width:96px;height:72px;object-fit:cover;margin:0;border-radius:6px;flex-shrink:0}@media (max-width:600px){.thumb{width:64px;height:48px}}
+.score{font-weight:700}.title{font-weight:600;color:var(--fg);text-decoration:none;font-size:1.05rem}
+.actions{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.5rem 0}
+img,video{max-width:100%;height:auto;border-radius:8px;margin:.5rem 0;display:block}
+.body{margin:.75rem 0;overflow-wrap:anywhere}.link{background:var(--bg);border-radius:8px;padding:.5rem;margin:.5rem 0;overflow-wrap:anywhere}
+.comment{border-left:2px solid var(--line);padding:.25rem 0 .25rem .75rem;margin:.5rem 0}.comment.removed{opacity:.6}
+.d1{margin-left:1rem}.d2{margin-left:2rem}.d3{margin-left:3rem}.d4{margin-left:4rem}.d5{margin-left:5rem}.d6{margin-left:5.5rem}.d7{margin-left:6rem}.d8{margin-left:6.5rem}
+@media (max-width:600px){.d1,.d2,.d3,.d4,.d5,.d6,.d7,.d8{margin-left:.6rem}}
+.modbar{margin-top:.5rem;padding:.5rem;border:1px dashed var(--warn);border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:.9rem}td,th{border-bottom:1px solid var(--line);padding:.35rem;text-align:left;vertical-align:top}
+.list{padding-left:1.2rem}details summary{cursor:pointer;color:var(--accent);margin:.3rem 0}
+pre{white-space:pre-wrap}code{overflow-wrap:anywhere}
+"#;

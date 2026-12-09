@@ -15,7 +15,13 @@ Verification fails if:
 * any artifact differs from its listed hash;
 * a file appears that isn't listed.
 
-Build `agora-release` from source (`cargo build -p agora-release`) to bootstrap trust. Release public key: *published by the maintainer with the first tagged release.*
+Build `agora-release` from source (`cargo build -p agora-release`) to bootstrap trust.
+
+**Release public key (Ed25519):**
+
+```
+91e6fa0d8da2403db8e8615bb8b0a1db107f1ff234c1ec93045d04f1615113d5
+```
 
 ## Produce
 
