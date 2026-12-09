@@ -1,0 +1,16 @@
+[package]
+name = "agora-proto"
+description = "Agora wire protocol: Nostr (NIP-01) events, filters, messages, PoW and community kinds. Pure, no I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+k256.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
