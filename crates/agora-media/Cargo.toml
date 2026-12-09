@@ -1,0 +1,24 @@
+[package]
+name = "agora-media"
+description = "Agora media hardening: metadata stripping, upload screening, perceptual hashing and a seccomp/landlock-sandboxed decode worker."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+thiserror.workspace = true
+rand.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+seccompiler = "0.5"
+landlock = "0.4"
+
+[dev-dependencies]
+sha2.workspace = true
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "agora-media-worker"
+path = "src/bin/agora-media-worker.rs"

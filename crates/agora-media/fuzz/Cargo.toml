@@ -1,0 +1,47 @@
+[package]
+name = "agora-media-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+agora-media = { path = ".." }
+
+# Standalone workspace so this crate is not a member of the root Agora workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fuzz_mp4"
+path = "fuzz_targets/fuzz_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_check_clean"
+path = "fuzz_targets/fuzz_check_clean.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sanitize_image"
+path = "fuzz_targets/fuzz_sanitize_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_phash"
+path = "fuzz_targets/fuzz_phash.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,101 @@
+//! Operator configuration (TOML). Every field has a safe default.
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Listen address. Keep this on loopback and expose it as a Tor onion service.
+    pub listen: String,
+    pub data_dir: PathBuf,
+    /// Public base URL used in blob descriptors, e.g. http://xyz.onion
+    pub public_url: String,
+    pub name: String,
+    pub limits: Limits,
+    pub pow: Pow,
+    pub time: TimePolicy,
+    pub media: Media,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_connections: usize,
+    pub max_subs_per_conn: usize,
+    pub max_message_bytes: usize,
+    pub conn_events_per_min: u32,
+    pub conn_reqs_per_min: u32,
+    pub pubkey_events_per_min: u32,
+    pub new_pubkey_events_per_hour: u32,
+    pub global_events_per_sec: u32,
+    pub query_timeout_ms: u64,
+    pub default_limit: u32,
+    /// Identical normalized text from DIFFERENT keys within 24h beyond this count is refused.
+    pub max_duplicate_copies: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pow {
+    /// Bits required for ordinary events from established keys.
+    pub base_bits: u32,
+    /// Bits required while a key is new to this relay (first seen < new_key_secs ago).
+    pub new_key_bits: u32,
+    pub new_key_secs: u64,
+    pub report_bits: u32,
+    pub appeal_bits: u32,
+    pub genesis_bits: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimePolicy {
+    pub max_future_secs: u64,
+    /// Max age of created_at relative to the first time this relay saw the key.
+    /// Stops attackers from fabricating "old" accounts by backdating events.
+    pub max_backdate_secs: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Media {
+    pub enabled: bool,
+    pub max_upload_bytes: usize,
+    pub uploads_per_hour_per_pubkey: u32,
+    /// Path of agora-media-worker; default: next to this executable.
+    pub worker_path: Option<PathBuf>,
+    pub worker_timeout_secs: u64,
+    /// Max Hamming distance for a perceptual-hash list match.
+    pub phash_distance: u32,
+    pub max_concurrent_jobs: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { listen: "127.0.0.1:7777".into(), data_dir: "./agora-relay-data".into(), public_url: "http://127.0.0.1:7777".into(), name: "agora relay".into(),
+            limits: Limits::default(), pow: Pow::default(), time: TimePolicy::default(), media: Media::default() }
+    }
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_connections: 1024, max_subs_per_conn: 32, max_message_bytes: agora_proto::limits::MAX_MESSAGE_BYTES, conn_events_per_min: 120,
+            conn_reqs_per_min: 240, pubkey_events_per_min: 30, new_pubkey_events_per_hour: 20, global_events_per_sec: 500, query_timeout_ms: 2000,
+            default_limit: 500, max_duplicate_copies: 2 }
+    }
+}
+impl Default for Pow {
+    fn default() -> Self { Self { base_bits: 8, new_key_bits: 16, new_key_secs: 86_400, report_bits: 16, appeal_bits: 16, genesis_bits: 18 } }
+}
+impl Default for TimePolicy {
+    fn default() -> Self { Self { max_future_secs: 300, max_backdate_secs: 48 * 3600 } }
+}
+impl Default for Media {
+    fn default() -> Self { Self { enabled: true, max_upload_bytes: 50 << 20, uploads_per_hour_per_pubkey: 30, worker_path: None, worker_timeout_secs: 30, phash_distance: 6, max_concurrent_jobs: 4 } }
+}
+
+impl Config {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let s = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&s)?)
+    }
+}

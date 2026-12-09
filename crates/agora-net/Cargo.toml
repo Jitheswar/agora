@@ -1,0 +1,18 @@
+[package]
+name = "agora-net"
+description = "Agora transport abstraction: Tor SOCKS5 (stream isolation, remote DNS), loopback-only dev transport, WebSocket + HTTP over any transport."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+thiserror.workspace = true
+url = "2"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"

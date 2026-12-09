@@ -1,0 +1,22 @@
+[package]
+name = "agora-e2e"
+description = "End-to-end, failover and adversarial tests (spawns real relay processes)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+agora-proto = { path = "../agora-proto" }
+agora-core = { path = "../agora-core" }
+agora-client = { path = "../agora-client" }
+agora-net = { path = "../agora-net" }
+tokio.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile = "3"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

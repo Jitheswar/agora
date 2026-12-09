@@ -2,6 +2,12 @@
 resolver = "2"
 members = [
   "crates/agora-proto",
+  "crates/agora-core",
+  "crates/agora-media",
+  "crates/agora-relay",
+  "crates/agora-net",
+  "crates/agora-client",
+  "crates/agora-e2e",
 ]
 
 [workspace.package]

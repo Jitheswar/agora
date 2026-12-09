@@ -1,0 +1,29 @@
+[package]
+name = "agora-relay"
+description = "Agora server: Nostr relay + Blossom media server with anti-abuse policy, hash screening and operator controls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agora-relay"
+path = "src/main.rs"
+
+[dependencies]
+agora-proto = { path = "../agora-proto" }
+agora-media = { path = "../agora-media" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+axum = { version = "0.7", features = ["ws"] }
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
