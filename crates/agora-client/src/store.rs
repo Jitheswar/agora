@@ -119,7 +119,12 @@ pub struct Joined {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OutboxItem { pub event: Event, pub pending: Vec<String>, pub iso: String, pub attempts: u32 }
+pub struct OutboxItem {
+    pub event: Event, pub pending: Vec<String>, pub iso: String, pub attempts: u32,
+    /// Delayed-send mode: don't send before this unix time.
+    #[serde(default)]
+    pub not_before: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cached { pub ev: Event, pub first_seen: u64, pub relays: BTreeSet<String>, pub pinned: bool }
@@ -143,10 +148,14 @@ pub struct Settings {
     pub web_accent: Option<String>,
     /// WASM ranking plugins kept inside the encrypted store: (name, hex bytes).
     pub plugin_blobs: Vec<(String, String)>,
+    /// Delayed sending (privacy mode): mean of the random per-event delay, 0 = off.
+    pub send_delay_mean_secs: u64,
+    /// Remove audio tracks from uploaded videos by default.
+    pub strip_audio: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { data_saver: false, budget_bytes: 32 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false, persona_switch_secs: 20, web_theme: "auto".into(), web_accent: None, plugin_blobs: vec![] }
+        Self { data_saver: false, budget_bytes: 32 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false, persona_switch_secs: 20, web_theme: "auto".into(), web_accent: None, plugin_blobs: vec![], send_delay_mean_secs: 0, strip_audio: false }
     }
 }
 

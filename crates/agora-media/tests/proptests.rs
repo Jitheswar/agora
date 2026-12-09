@@ -30,7 +30,7 @@ fn exercise(data: &[u8]) {
     let _ = mp4::walk(data);
     let _ = mp4::sanitize(data);
     let _ = perceptual_hash(data, &l);
-    if let Ok(out) = sanitize(data, &l, SanitizeOpts { unlink: true, max_output_dim: Some(64) }) {
+    if let Ok(out) = sanitize(data, &l, SanitizeOpts { unlink: true, max_output_dim: Some(64), strip_audio: false }) {
         // Whatever we produce must itself be clean.
         assert!(check_clean(&out.bytes, out.kind).is_ok(), "sanitize output not clean ({kind:?})");
     }

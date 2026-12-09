@@ -70,11 +70,14 @@
 //! **Residuals** (what an accepted, scrubbed file can still carry):
 //!
 //! * The media itself: pixels and audio are not re-encoded, so anything visible or audible
-//!   survives, as does sensor noise that could fingerprint the camera.
+//!   survives (unless audio is removed, see below), as does sensor noise that could fingerprint the camera.
 //! * AAC raw data blocks are not parsed: fill elements (FIL, `id_syn_ele` 6) and data-stream
 //!   elements (DSE, 4) inside AAC frames could carry bytes. Finding them requires Huffman-decoding
 //!   the channel elements, which this module deliberately does not do. These are
 //!   audio-bitstream-internal, not container metadata; common encoders use FIL only for padding.
+//!   [`Mp4Options::strip_audio`] ([`sanitize_with`]) removes audio tracks entirely — voices and
+//!   this channel with them — by dropping each `soun` `trak` (relabelled `free`) so its samples
+//!   become unreferenced `mdat` bytes, which are zeroed.
 //! * Parameter sets carry no free-form user data: H.264 SPS/PPS and their VUI are purely numeric
 //!   (profile/level, dimensions, aspect ratio, colour description, timing, HRD, bitstream
 //!   restrictions), as are HEVC VPS/SPS/PPS/VUI. HEVC's `vps/sps/pps_extension_data_flag` bits
@@ -322,20 +325,39 @@ fn first_video_dims(d: &[u8], boxes: &[BoxRef]) -> (u32, u32) {
     (0, 0)
 }
 
+/// Options for [`sanitize_with`] / [`check_clean_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mp4Options {
+    /// Remove every audio (`soun`) track: [`sanitize_with`] relabels each audio `trak` as a
+    /// zero-filled `free` box, after which the audio samples are unreferenced `mdat` bytes and are
+    /// zeroed too. This removes voices and background sound, and with them the AAC fill/DSE
+    /// elements that are not otherwise parsed. Audio codecs need not be on the allowlist when they
+    /// are removed. [`check_clean_with`] rejects any remaining audio track.
+    pub strip_audio: bool,
+}
+
 /// Scrub metadata from an MP4/MOV file in place (see the module documentation).
+/// Same as [`sanitize_with`] with default options (audio kept).
 pub fn sanitize(input: &[u8]) -> Result<Mp4Sanitized, MediaError> {
+    sanitize_with(input, &Mp4Options::default())
+}
+
+/// [`sanitize`] with options. The output has exactly the input's length and passes
+/// [`check_clean_with`] with the same options.
+pub fn sanitize_with(input: &[u8], opts: &Mp4Options) -> Result<Mp4Sanitized, MediaError> {
     let boxes = walk(input)?;
     require_structure(&boxes)?;
     reject_fragmented(&boxes)?;
-    enforce_codec_allowlist(input, &boxes)?;
+    let drop = dropped_tracks(input, &boxes, opts)?;
+    enforce_codec_allowlist(input, &boxes, &drop)?;
     let mut out = input.to_vec();
     let (width, height) = first_video_dims(input, &boxes);
-    process_boxes(input, &boxes, Some(&mut out))?;
-    process_tracks(input, &boxes, Some(&mut out))?;
+    process_boxes(input, &boxes, Some(&mut out), &drop)?;
+    process_tracks(input, &boxes, Some(&mut out), &drop)?;
     // Defence in depth: overlapping or otherwise contradictory sample tables could leave the
     // scrub incomplete (e.g. one track's rewrite landing in another's zeroed samples). Never hand
     // out a file that would not pass screening.
-    check_clean(&out).map_err(|e| match e {
+    check_clean_with(&out, opts).map_err(|e| match e {
         MediaError::MetadataPresent(what) => {
             MediaError::malformed(format!("mp4 scrub could not be verified ({what}); inconsistent sample tables"))
         }
@@ -353,12 +375,29 @@ pub fn sanitize(input: &[u8]) -> Result<Mp4Sanitized, MediaError> {
 /// [`MediaError::UnsupportedFeature`]. Sample tables and NAL length prefixes are parsed, but
 /// nothing is decoded.
 pub fn check_clean(input: &[u8]) -> Result<(), MediaError> {
+    check_clean_with(input, &Mp4Options::default())
+}
+
+/// [`check_clean`] with options: with [`Mp4Options::strip_audio`], a file that still has an audio
+/// track is rejected with `MetadataPresent("mp4 audio track present")`.
+pub fn check_clean_with(input: &[u8], opts: &Mp4Options) -> Result<(), MediaError> {
     let boxes = walk(input)?;
     require_structure(&boxes)?;
     reject_fragmented(&boxes)?;
-    enforce_codec_allowlist(input, &boxes)?;
-    process_tracks(input, &boxes, None)?;
-    process_boxes(input, &boxes, None)
+    if opts.strip_audio && !dropped_tracks(input, &boxes, opts)?.is_empty() {
+        return Err(MediaError::MetadataPresent("mp4 audio track present"));
+    }
+    enforce_codec_allowlist(input, &boxes, &[])?;
+    process_tracks(input, &boxes, None, &[])?;
+    process_boxes(input, &boxes, None, &[])
+}
+
+/// Start offsets of the `trak` boxes [`sanitize_with`] removes entirely.
+fn dropped_tracks(d: &[u8], boxes: &[BoxRef], opts: &Mp4Options) -> Result<Vec<usize>, MediaError> {
+    if !opts.strip_audio {
+        return Ok(Vec::new());
+    }
+    Ok(tracks(boxes)?.into_iter().filter(|t| handler_type(d, t) == Some(*b"soun")).map(|t| t.start).collect())
 }
 
 // ---- Box allowlist ----------------------------------------------------------------------------
@@ -516,7 +555,7 @@ fn must_be_zero(d: &[u8], b: &BoxRef) -> Result<ZeroRanges, MediaError> {
 /// Scrub (`out` is `Some`) or verify (`out` is `None`) the box tree: padding is zeroed, boxes
 /// outside the allowlist become zero-filled `free` boxes of the same size, and the
 /// [`must_be_zero`] ranges of allowlisted boxes are zeroed. Always reads from `d`.
-fn process_boxes(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> Result<(), MediaError> {
+fn process_boxes(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>, drop: &[usize]) -> Result<(), MediaError> {
     // End of the most recent dropped box: its descendants are already zeroed.
     let mut dropped_until = 0;
     for b in boxes {
@@ -525,8 +564,9 @@ fn process_boxes(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> R
         }
         if is_padding(&b.typ) {
             zero_range(d, out.as_deref_mut(), b.payload..b.end, "mp4 padding box with data")?;
-        } else if !box_allowed(d, b) {
+        } else if !box_allowed(d, b) || (b.typ == *b"trak" && drop.contains(&b.start)) {
             let why = match &b.typ {
+                b"trak" => "mp4 audio track present",
                 b"udta" => "mp4 udta box",
                 b"meta" => "mp4 meta box",
                 b"uuid" => "mp4 uuid box",
@@ -553,8 +593,8 @@ fn process_boxes(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> R
 
 /// Enforce the codec / data-reference allowlist on every track (before anything is scrubbed, so
 /// that unsupported files are reported as such rather than as "metadata present").
-fn enforce_codec_allowlist(d: &[u8], boxes: &[BoxRef]) -> Result<(), MediaError> {
-    for t in tracks(boxes)? {
+fn enforce_codec_allowlist(d: &[u8], boxes: &[BoxRef], drop: &[usize]) -> Result<(), MediaError> {
+    for t in tracks(boxes)?.into_iter().filter(|t| !drop.contains(&t.start)) {
         check_allowlist(d, &t, handler_type(d, &t))?;
     }
     Ok(())
@@ -594,6 +634,8 @@ impl Budget {
 /// The boxes of one `trak` that matter for locating and interpreting its samples.
 #[derive(Default)]
 struct Track {
+    /// Offset of the `trak` box.
+    start: usize,
     hdlr: Option<BoxRef>,
     stsz: Option<BoxRef>,
     stz2: Option<BoxRef>,
@@ -628,7 +670,7 @@ fn tracks(boxes: &[BoxRef]) -> Result<Vec<Track>, MediaError> {
         if trak.typ != *b"trak" || trak.parent != *b"moov" || trak.depth != 1 {
             continue;
         }
-        let mut t = Track::default();
+        let mut t = Track { start: trak.start, ..Track::default() };
         // Ancestors (end offset, type) of the current box below the trak.
         let mut stack: Vec<(usize, [u8; 4])> = Vec::new();
         for b in boxes[i + 1..].iter().take_while(|b| b.start < trak.end) {
@@ -1240,12 +1282,13 @@ fn check_allowlist(d: &[u8], t: &Track, handler: Option<[u8; 4]>) -> Result<(), 
 /// Scrub (`out` is `Some`) or verify (`out` is `None`) the sample data of every track: zero
 /// non-audio/video tracks and their sample descriptions, and turn SEI NAL units of H.264/HEVC
 /// video into filler. Tables and samples are always read from `d`.
-fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> Result<(), MediaError> {
+fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>, drop: &[usize]) -> Result<(), MediaError> {
     let mdats: Vec<_> = boxes.iter().filter(|b| b.depth == 0 && b.typ == *b"mdat").map(|b| b.payload..b.end).collect();
     let mut budget = Budget::new(d.len());
     // Byte ranges referenced as samples by any track (adjacent samples merged).
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
-    for t in tracks(boxes)? {
+    // Dropped tracks reference nothing: their samples become unreferenced mdat bytes (zeroed).
+    for t in tracks(boxes)?.into_iter().filter(|t| !drop.contains(&t.start)) {
         let handler = handler_type(d, &t);
         let note = |covered: &mut Vec<std::ops::Range<usize>>, r: &std::ops::Range<usize>| match covered.last_mut() {
             Some(last) if last.end == r.start => last.end = r.end,

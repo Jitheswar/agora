@@ -82,7 +82,11 @@ const TRUST_CACHE_SECS: u64 = 300;
 pub struct PersonaInfo { pub index: u32, pub label: String, pub pubkey: PubKey }
 
 #[derive(Clone, Debug)]
-pub struct PublishReport { pub event: Event, pub results: Vec<(String, RelayResult)> }
+pub struct PublishReport {
+    pub event: Event, pub results: Vec<(String, RelayResult)>,
+    /// Delayed-send mode: the unix time the event will be sent (results is empty).
+    pub scheduled_at: Option<u64>,
+}
 impl PublishReport {
     pub fn accepted(&self) -> usize { self.results.iter().filter(|r| matches!(r.1, RelayResult::Accepted(_))).count() }
 }
@@ -115,6 +119,17 @@ fn now() -> u64 { model::unix_now() }
 
 /// Never mine more than this, whatever a relay advertises (~16M hashes).
 pub const MAX_POW_BITS: u32 = 24;
+/// Relays accept created_at up to 5 minutes ahead; scheduled sends stay inside that.
+pub const MAX_SEND_DELAY_SECS: u64 = 270;
+
+/// Exponential (Poisson-process) delay with the given mean for uniform u in (0,1],
+/// truncated at MAX_SEND_DELAY_SECS.
+pub fn send_delay(mean: u64, u: f64) -> u64 {
+    if mean == 0 { return 0; }
+    let d = -(mean as f64) * u.clamp(f64::MIN_POSITIVE, 1.0).ln();
+    (d.round() as u64).min(MAX_SEND_DELAY_SECS)
+}
+
 fn rand_below(n: u64) -> u64 { if n == 0 { 0 } else { rand::Rng::gen_range(&mut rand::rngs::OsRng, 0..=n) } }
 
 impl Agora {
@@ -214,14 +229,21 @@ impl Agora {
     pub async fn publish(&mut self, persona: u32, mut u: UnsignedEvent, relays: Vec<String>) -> Result<PublishReport> {
         let keys = self.keys(persona)?;
         let p = self.persona(persona)?.clone();
+        // Delayed-send mode: an independent random delay per event, signed with the
+        // planned send time, hides when the user acted and smears session timing
+        // across personas. (It does not defeat an observer of both the user's
+        // uplink and the relay at send time; see THREAT_MODEL.md.)
+        let mean = self.store.data.settings.send_delay_mean_secs;
+        let delay = if mean > 0 && u.kind != COMMUNITY_GENESIS { send_delay(mean, 1.0 - rand::Rng::gen::<f64>(&mut rand::rngs::OsRng)) } else { 0 };
         // Blur the device clock (cross-persona clock-skew fingerprint) while staying in relays' windows.
-        u.created_at = now().saturating_sub(rand_below(self.store.data.settings.timestamp_fuzz_secs));
+        u.created_at = if delay > 0 { now() + delay } else { now().saturating_sub(rand_below(self.store.data.settings.timestamp_fuzz_secs)) };
         let bits = self.required_bits(u.kind, &relays, p.created).await;
         let mined = tokio::task::spawn_blocking(move || pow::mine(u, bits, None)).await.map_err(|e| Error::Msg(e.to_string()))?.ok_or_else(|| Error::Msg("pow failed".into()))?;
         let ev = mined.sign(&keys).map_err(|e| Error::Msg(e.to_string()))?;
         self.store.insert(ev.clone(), None, now(), true);
-        self.store.data.outbox.push(OutboxItem { event: ev.clone(), pending: relays, iso: p.iso.clone(), attempts: 0 });
+        self.store.data.outbox.push(OutboxItem { event: ev.clone(), pending: relays, iso: p.iso.clone(), attempts: 0, not_before: if delay > 0 { ev.created_at } else { 0 } });
         self.save()?;
+        if delay > 0 { return Ok(PublishReport { scheduled_at: Some(ev.created_at), event: ev, results: vec![] }); }
         // Timing correlation: if a DIFFERENT persona published recently, wait a
         // randomized gap so a relay can't link personas by back-to-back activity.
         let gap = self.store.data.settings.persona_switch_secs;
@@ -236,7 +258,7 @@ impl Agora {
         if jitter > 0 { tokio::time::sleep(Duration::from_millis(jitter)).await; }
         let results = self.flush_one(ev.id).await;
         self.save()?;
-        Ok(PublishReport { event: ev, results })
+        Ok(PublishReport { event: ev, results, scheduled_at: None })
     }
 
     async fn flush_one(&mut self, id: EventId) -> Vec<(String, RelayResult)> {
@@ -261,7 +283,8 @@ impl Agora {
 
     /// Retry everything in the outbox (call periodically / when relays come back).
     pub async fn flush_outbox(&mut self) -> Result<(usize, usize)> {
-        let ids: Vec<EventId> = self.store.data.outbox.iter().map(|o| o.event.id).collect();
+        let t = now();
+        let ids: Vec<EventId> = self.store.data.outbox.iter().filter(|o| o.not_before <= t).map(|o| o.event.id).collect();
         let mut sent = 0;
         for id in ids {
             let res = self.flush_one(id).await;
@@ -271,6 +294,8 @@ impl Agora {
         Ok((sent, self.store.data.outbox.len()))
     }
     pub fn outbox_len(&self) -> usize { self.store.data.outbox.len() }
+    /// Outbox items still waiting for their scheduled (delayed) send time.
+    pub fn scheduled_len(&self) -> usize { let t = now(); self.store.data.outbox.iter().filter(|o| o.not_before > t).count() }
 
     // ------------------------------------------------------------ communities
 
@@ -571,7 +596,8 @@ impl Agora {
     pub async fn post(&mut self, persona: u32, c: EventId, title: &str, body: &str, link: Option<&str>, attachments: &[Vec<u8>]) -> Result<PublishReport> {
         let relays = self.relays_of(&c)?;
         let mut media = Vec::new();
-        for a in attachments { media.push(self.upload_media(persona, &c, a).await?); }
+        let strip = self.store.data.settings.strip_audio;
+        for a in attachments { media.push(self.upload_media_with(persona, &c, a, strip).await?); }
         let keys = self.keys(persona)?;
         let u = model::post(keys.public(), 0, c, title, body, link, &media);
         self.publish(persona, u, relays).await
@@ -711,11 +737,17 @@ impl Agora {
     // ------------------------------------------------------------ media
 
     pub async fn upload_media(&mut self, persona: u32, c: &EventId, bytes: &[u8]) -> Result<MediaRef> {
+        let strip = self.store.data.settings.strip_audio;
+        self.upload_media_with(persona, c, bytes, strip).await
+    }
+
+    /// Upload one attachment; strip_audio removes every audio track from videos.
+    pub async fn upload_media_with(&mut self, persona: u32, c: &EventId, bytes: &[u8], strip_audio: bool) -> Result<MediaRef> {
         let worker = self.opts.media_worker.clone().ok_or_else(|| Error::Msg("agora-media-worker not found".into()))?;
         let servers = self.joined(c)?.media.clone();
         if servers.is_empty() { return msg("community has no media servers"); }
         let b = bytes.to_vec();
-        let s = tokio::task::spawn_blocking(move || media::prepare(&worker, &b, Some(4096))).await.map_err(|e| Error::Msg(e.to_string()))??;
+        let s = tokio::task::spawn_blocking(move || media::prepare_with(&worker, &b, Some(4096), strip_audio)).await.map_err(|e| Error::Msg(e.to_string()))??;
         let keys = self.keys(persona)?;
         let iso = self.persona(persona)?.iso.clone();
         Ok(media::upload(self.pool.transport().as_ref(), &servers, &iso, &keys, &s).await?)

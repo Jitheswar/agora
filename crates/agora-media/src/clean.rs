@@ -24,6 +24,19 @@ use crate::{mp4, sniff, MediaError, MediaKind};
 ///
 /// `kind` must match the file's magic bytes.
 pub fn check_clean(bytes: &[u8], kind: MediaKind) -> Result<(), MediaError> {
+    check_clean_with(bytes, kind, &CheckOpts::default())
+}
+
+/// Options for [`check_clean_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckOpts {
+    /// MP4: additionally reject files that still contain an audio track (for uploads made with
+    /// [`crate::SanitizeOpts::strip_audio`]). Other kinds carry no audio and ignore this.
+    pub require_no_audio: bool,
+}
+
+/// [`check_clean`] with options.
+pub fn check_clean_with(bytes: &[u8], kind: MediaKind, opts: &CheckOpts) -> Result<(), MediaError> {
     if sniff(bytes) != Some(kind) {
         return Err(MediaError::malformed("content does not match declared media kind"));
     }
@@ -31,7 +44,7 @@ pub fn check_clean(bytes: &[u8], kind: MediaKind) -> Result<(), MediaError> {
         MediaKind::Jpeg => check_jpeg(bytes),
         MediaKind::Png => check_png(bytes),
         MediaKind::Gif => check_gif(bytes),
-        MediaKind::Mp4 => mp4::check_clean(bytes),
+        MediaKind::Mp4 => mp4::check_clean_with(bytes, &mp4::Mp4Options { strip_audio: opts.require_no_audio }),
         MediaKind::Webp => Err(MediaError::Unsupported),
     }
 }
@@ -255,4 +268,5 @@ pub(crate) const METADATA_REASONS: &[&str] = &[
     "mp4 non-allowlisted box",
     "mp4 vendor or name field",
     "mp4 trailing data in box",
+    "mp4 audio track present",
 ];

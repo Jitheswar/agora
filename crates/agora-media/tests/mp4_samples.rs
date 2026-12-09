@@ -4,8 +4,8 @@ mod common;
 
 use std::ops::Range;
 
-use agora_media::{check_clean, mp4, sanitize, Limits, MediaError, MediaKind, SanitizeOpts};
-use common::{contains, ffmpeg_mp4, have, scratch_dir};
+use agora_media::{check_clean, check_clean_with, mp4, sanitize, CheckOpts, Limits, MediaError, MediaKind, SanitizeOpts};
+use common::{contains, ffmpeg_av_mp4, ffmpeg_mp4, have, scratch_dir};
 
 const MARKER: &str = "GPS:51.5,-0.12 SERIAL:ABC123";
 
@@ -568,7 +568,7 @@ fn ffmpeg_mp4_still_scrubs() {
 
 // ---- Box allowlist ----
 
-/// Append \`child\` to the moov box, which \`build\` places last.
+/// Append `child` to the moov box, which `build` places last.
 fn append_to_moov(file: &[u8], child: &[u8]) -> Vec<u8> {
     let pos = file.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
     let mut f = file[..pos].to_vec();
@@ -680,8 +680,8 @@ fn trailing_bytes_in_allowlisted_boxes_are_zeroed() {
     assert_scrubbed(&h, "mp4 vendor or name field", &["appl"]);
 }
 
-/// x265 stores its settings in an SEI inside \`hvcC\`; QuickTime output adds a minf \`hdlr\`,
-/// \`fiel\`, \`sdtp\` and a \`wide\` box. The scrubbed file must still decode.
+/// x265 stores its settings in an SEI inside `hvcC`; QuickTime output adds a minf `hdlr`,
+/// `fiel`, `sdtp` and a `wide` box. The scrubbed file must still decode.
 #[test]
 fn ffmpeg_x265_mov_decodes_after_scrub() {
     if !have("ffmpeg") {
@@ -715,7 +715,97 @@ fn ffmpeg_x265_mov_decodes_after_scrub() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// \`cargo test -p agora-media --test mp4_samples -- --ignored\` adds these files to the fuzz corpus.
+// ---- strip_audio ----
+
+const NO_AUDIO: CheckOpts = CheckOpts { require_no_audio: true };
+const STRIP: mp4::Mp4Options = mp4::Mp4Options { strip_audio: true };
+
+#[test]
+fn strip_audio_synthetic() {
+    let video = Trk::new(b"vide", avc1(), vec![len4(IDR), len4(SLICE)]);
+    let audio = Trk::new(b"soun", mp4a(0x40, &[0x12, 0x10]), vec![MARKER.as_bytes().to_vec(), b"more-audio".to_vec()]);
+    let built = build(&[video, audio]);
+    let f = &built.file;
+    check(f).unwrap();
+    assert_eq!(check_clean_with(f, MediaKind::Mp4, &NO_AUDIO), Err(MediaError::MetadataPresent("mp4 audio track present")));
+    // Default: audio kept byte for byte.
+    assert_eq!(mp4::sanitize(f).unwrap().bytes, *f);
+    let out = mp4::sanitize_with(f, &STRIP).unwrap();
+    let o = &out.bytes;
+    assert_eq!(o.len(), f.len());
+    assert_eq!((out.width, out.height), (64, 48));
+    check_clean_with(o, MediaKind::Mp4, &NO_AUDIO).unwrap();
+    check(o).unwrap();
+    for r in &built.samples[1] {
+        assert!(o[r.clone()].iter().all(|&b| b == 0), "audio sample bytes zeroed");
+    }
+    for r in &built.samples[0] {
+        assert_eq!(o[r.clone()], f[r.clone()], "video samples untouched");
+    }
+    assert!(!contains(o, "mp4a") && !contains(o, "esds") && !contains(o, MARKER));
+    // Same through the crate-level API.
+    let opts = SanitizeOpts { strip_audio: true, ..SanitizeOpts::default() };
+    assert_eq!(sanitize(f, &Limits::default(), opts).unwrap().bytes, *o);
+    // An audio codec off the allowlist is fine when it is being removed.
+    let opus = Trk::new(b"soun", bx(b"Opus", &[0u8; 28]), vec![b"opus".to_vec()]);
+    let f = build(&[Trk::new(b"vide", avc1(), vec![len4(IDR)]), opus]).file;
+    assert_eq!(mp4::sanitize(&f).map(|_| ()), Err(MediaError::UnsupportedFeature("audio codec not on the allowlist")));
+    check_clean_with(&mp4::sanitize_with(&f, &STRIP).unwrap().bytes, MediaKind::Mp4, &NO_AUDIO).unwrap();
+}
+
+fn ffprobe_streams(path: &std::path::Path) -> String {
+    let st = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(path).output().unwrap();
+    assert!(st.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&st.stderr));
+    String::from_utf8_lossy(&st.stdout).into_owned()
+}
+
+#[test]
+fn strip_audio_ffmpeg_h264_aac() {
+    let dir = scratch_dir("strip-audio");
+    let Some(input) = ffmpeg_av_mp4(&dir) else { return };
+    if !have("ffprobe") {
+        return;
+    }
+    // AAC packet positions in the original file.
+    let pk = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "packet=size,pos", "-of", "csv=p=0"])
+        .arg(dir.join("av.mp4"))
+        .output()
+        .unwrap();
+    let audio: Vec<(usize, usize)> = String::from_utf8_lossy(&pk.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split(',');
+            let size = it.next()?.trim().parse().ok()?;
+            let pos = it.next()?.trim().parse().ok()?;
+            Some((pos, size))
+        })
+        .collect();
+    assert!(audio.len() > 5, "ffprobe packets: {}", String::from_utf8_lossy(&pk.stdout));
+    assert!(audio.iter().any(|&(p, s)| input[p..p + s].iter().any(|&b| b != 0)));
+
+    // Without the option the audio is kept.
+    let kept = mp4::sanitize(&input).unwrap().bytes;
+    let kept_path = dir.join("kept.mp4");
+    std::fs::write(&kept_path, &kept).unwrap();
+    assert_eq!(ffprobe_streams(&kept_path).lines().collect::<Vec<_>>(), ["video", "audio"]);
+    assert!(check_clean_with(&kept, MediaKind::Mp4, &NO_AUDIO).is_err());
+
+    let out = mp4::sanitize_with(&input, &STRIP).unwrap().bytes;
+    assert_eq!(out.len(), input.len());
+    check_clean_with(&out, MediaKind::Mp4, &NO_AUDIO).unwrap();
+    for &(p, s) in &audio {
+        assert!(out[p..p + s].iter().all(|&b| b == 0), "audio packet at {p} not zeroed");
+    }
+    let path = dir.join("noaudio.mp4");
+    std::fs::write(&path, &out).unwrap();
+    assert_eq!(ffprobe_streams(&path).trim(), "video");
+    let dec = std::process::Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&path).args(["-f", "null", "-"]).output().unwrap();
+    assert!(dec.status.success(), "decode failed: {}", String::from_utf8_lossy(&dec.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `cargo test -p agora-media --test mp4_samples -- --ignored` adds these files to the fuzz corpus.
 #[test]
 #[ignore]
 fn write_fuzz_seeds() {

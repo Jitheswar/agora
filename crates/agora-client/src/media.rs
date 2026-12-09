@@ -29,8 +29,12 @@ pub enum MediaClientError {
     DataSaver,
 }
 
-pub fn prepare(worker: &Path, bytes: &[u8], max_dim: Option<u32>) -> Result<Sanitized, MediaClientError> {
-    match sandboxed(worker, WorkerOp::Sanitize { unlink: true, max_output_dim: max_dim }, bytes, Duration::from_secs(120)) {
+pub fn prepare(worker: &Path, bytes: &[u8], max_dim: Option<u32>) -> Result<Sanitized, MediaClientError> { prepare_with(worker, bytes, max_dim, false) }
+
+/// Sanitize in the sandboxed worker; strip_audio removes every audio track from videos.
+pub fn prepare_with(worker: &Path, bytes: &[u8], max_dim: Option<u32>, strip_audio: bool) -> Result<Sanitized, MediaClientError> {
+    let op = WorkerOp::SanitizeWith(agora_media::SanitizeOpts { unlink: true, max_output_dim: max_dim, strip_audio });
+    match sandboxed(worker, op, bytes, Duration::from_secs(120)) {
         Ok(WorkerOutput::Sanitized(s)) => Ok(s),
         Ok(_) => Err(MediaClientError::Process("unexpected worker output".into())),
         Err(e) => Err(MediaClientError::Process(e.to_string())),

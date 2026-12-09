@@ -122,9 +122,9 @@ fn webp_becomes_jpeg_and_is_rejected_by_check_clean() {
 #[test]
 fn max_output_dim_downscales() {
     let input = encode(&test_image(400, 200, 0), ImageFormat::Png);
-    let out = sanitize(&input, &Limits::default(), SanitizeOpts { unlink: false, max_output_dim: Some(100) }).unwrap();
+    let out = sanitize(&input, &Limits::default(), SanitizeOpts { unlink: false, max_output_dim: Some(100), strip_audio: false }).unwrap();
     assert_eq!((out.width, out.height), (100, 50));
-    let gif = sanitize(&animated_gif(40, 20, 2), &Limits::default(), SanitizeOpts { unlink: false, max_output_dim: Some(10) }).unwrap();
+    let gif = sanitize(&animated_gif(40, 20, 2), &Limits::default(), SanitizeOpts { unlink: false, max_output_dim: Some(10), strip_audio: false }).unwrap();
     assert_eq!((gif.width, gif.height), (10, 5));
     assert_eq!(gif_frame_count(&gif.bytes), 2);
 }
@@ -135,7 +135,7 @@ fn sha(b: &[u8]) -> [u8; 32] {
 
 #[test]
 fn unlink_changes_hash_but_not_perception() {
-    let unlink = SanitizeOpts { unlink: true, max_output_dim: None };
+    let unlink = SanitizeOpts { unlink: true, max_output_dim: None, strip_audio: false };
     let inputs = [
         jpeg_with_metadata(320, 240, 1),
         png_with_metadata(320, 240),

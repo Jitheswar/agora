@@ -327,6 +327,26 @@ pub fn ffmpeg_mp4(dir: &Path) -> Option<Vec<u8>> {
     std::fs::read(&path).ok()
 }
 
+/// H.264 + AAC MP4 (1 s, ffmpeg's native AAC encoder), or `None` if ffmpeg/libx264 is unavailable.
+pub fn ffmpeg_av_mp4(dir: &Path) -> Option<Vec<u8>> {
+    if !have("ffmpeg") {
+        eprintln!("ffmpeg not found; skipping");
+        return None;
+    }
+    let path = dir.join("av.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    std::fs::read(&path).ok()
+}
+
 pub fn scratch_dir(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("agora-media-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).expect("tmpdir");

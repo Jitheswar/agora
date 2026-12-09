@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agora_media::{check_clean, sandboxed, worker_path, MediaError, MediaKind, WorkerOp, WorkerOutput};
+use agora_media::{check_clean, check_clean_with, sandboxed, worker_path, CheckOpts, MediaError, MediaKind, SanitizeOpts, WorkerOp, WorkerOutput};
 use common::*;
 use image::ImageFormat;
 
@@ -164,4 +164,39 @@ fn worker_path_is_found() {
     assert!(p.ends_with("agora-media-worker"));
     assert!(sandboxed(&p, WorkerOp::CheckClean, &encode(&test_image(4, 4, 0), ImageFormat::Png), T).is_ok());
     assert!(matches!(sandboxed(Path::new("/nonexistent/worker"), WorkerOp::CheckClean, &[], T), Err(MediaError::Sandbox(_))));
+}
+
+#[test]
+fn strip_audio_in_sandbox() {
+    let dir = scratch_dir("sandbox-strip-audio");
+    let Some(input) = ffmpeg_av_mp4(&dir) else { return };
+    let no_audio = CheckOpts { require_no_audio: true };
+    let strip = WorkerOp::SanitizeWith(SanitizeOpts { strip_audio: true, ..SanitizeOpts::default() });
+    let WorkerOutput::Sanitized(s) = sandboxed(worker(), strip, &input, T).unwrap() else { panic!() };
+    assert_eq!((s.kind, s.bytes.len()), (MediaKind::Mp4, input.len()));
+    check_clean_with(&s.bytes, MediaKind::Mp4, &no_audio).unwrap();
+    // Same bytes as in-process.
+    let local = agora_media::sanitize(&input, &agora_media::Limits::default(), SanitizeOpts { strip_audio: true, ..SanitizeOpts::default() }).unwrap();
+    assert_eq!(local.bytes, s.bytes);
+    // SanitizeWith without strip_audio, and the legacy op, keep the audio track.
+    let keep = WorkerOp::SanitizeWith(SanitizeOpts::default());
+    let WorkerOutput::Sanitized(k) = sandboxed(worker(), keep, &input, T).unwrap() else { panic!() };
+    let WorkerOutput::Sanitized(legacy) = sandboxed(worker(), sanitize_op(), &input, T).unwrap() else { panic!() };
+    assert_eq!(k.bytes, legacy.bytes);
+    check_clean(&k.bytes, MediaKind::Mp4).unwrap();
+    assert_eq!(check_clean_with(&k.bytes, MediaKind::Mp4, &no_audio), Err(MediaError::MetadataPresent("mp4 audio track present")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitize_with_flags_are_validated_by_the_worker() {
+    // Raw request: op 5, dim 0, flags byte with an unknown bit set.
+    let mut child = Command::new(worker()).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut req = vec![5u8, 0, 0, 0, 0, 0x80];
+    req.extend(minimal_mp4());
+    child.stdin.take().unwrap().write_all(&req).unwrap();
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    child.wait().unwrap();
+    assert_eq!(out.first(), Some(&7), "sandbox/protocol error status");
 }

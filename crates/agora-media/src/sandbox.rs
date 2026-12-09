@@ -10,6 +10,7 @@
 //! | `2`    | sanitize + unlink          | same as 1                                    |
 //! | `3`    | perceptual hash            | `u64 BE`                                     |
 //! | `4`    | check_clean (kind sniffed) | empty                                        |
+//! | `5`    | sanitize with flags: the payload starts with a flags byte (bit 0 unlink, bit 1 strip_audio, others 0) | same as 1 |
 //! | `0xEE` | selftest: try to escape    | never succeeds on a working sandbox          |
 //!
 //! Response (worker stdout): `status: u8` (0 = ok), then the success payload, or for errors a
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{MediaError, MediaKind, Sanitized};
+use crate::{MediaError, MediaKind, SanitizeOpts, Sanitized};
 
 /// Maximum number of bytes accepted from the worker's stdout.
 pub const MAX_WORKER_OUTPUT: u64 = 256 * 1024 * 1024;
@@ -36,6 +37,9 @@ pub enum WorkerOp {
         /// See [`crate::SanitizeOpts::max_output_dim`].
         max_output_dim: Option<u32>,
     },
+    /// [`crate::sanitize`] with the full [`SanitizeOpts`] (including
+    /// [`SanitizeOpts::strip_audio`]). Uses op `5`; [`WorkerOp::Sanitize`] keeps ops `1`/`2`.
+    SanitizeWith(SanitizeOpts),
     /// [`crate::perceptual_hash`].
     PerceptualHash,
     /// [`crate::check_clean`] with the kind sniffed from the payload.
@@ -46,8 +50,9 @@ pub enum WorkerOp {
 }
 
 impl WorkerOp {
-    fn header(self) -> [u8; 5] {
+    fn header(self) -> Vec<u8> {
         let (op, dim) = match self {
+            WorkerOp::SanitizeWith(o) => (5, o.max_output_dim.unwrap_or(0)),
             WorkerOp::Sanitize { unlink: false, max_output_dim } => (1u8, max_output_dim.unwrap_or(0)),
             WorkerOp::Sanitize { unlink: true, max_output_dim } => (2, max_output_dim.unwrap_or(0)),
             WorkerOp::PerceptualHash => (3, 0),
@@ -55,14 +60,18 @@ impl WorkerOp {
             WorkerOp::SelftestEscape => (0xEE, 0),
         };
         let d = dim.to_be_bytes();
-        [op, d[0], d[1], d[2], d[3]]
+        let mut h = vec![op, d[0], d[1], d[2], d[3]];
+        if let WorkerOp::SanitizeWith(o) = self {
+            h.push(u8::from(o.unlink) | (u8::from(o.strip_audio) << 1));
+        }
+        h
     }
 }
 
 /// Successful worker result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutput {
-    /// Result of [`WorkerOp::Sanitize`].
+    /// Result of [`WorkerOp::Sanitize`] / [`WorkerOp::SanitizeWith`].
     Sanitized(Sanitized),
     /// Result of [`WorkerOp::PerceptualHash`].
     PerceptualHash(u64),
@@ -144,7 +153,7 @@ fn decode_response(op: WorkerOp, out: &[u8]) -> Result<WorkerOutput, MediaError>
     }
     let bad = || MediaError::Sandbox("malformed worker response".into());
     match op {
-        WorkerOp::Sanitize { .. } => {
+        WorkerOp::Sanitize { .. } | WorkerOp::SanitizeWith(_) => {
             if rest.len() < 9 {
                 return Err(bad());
             }

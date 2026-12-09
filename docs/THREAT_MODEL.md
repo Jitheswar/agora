@@ -31,7 +31,13 @@
   * `created_at` is fuzzed backwards by up to 30 s.
   * Publishing waits a random 0-1.5 s.
   * When a *different* persona published recently, the client waits a randomized gap (default 20-40 s), so back-to-back activity on one device doesn't link two personas at a relay.
-  * Residual risk: a relay that sees a persona's circuit reconnect at the same moments as another's can still correlate over long periods. Use separate devices or Tor instances for high-risk personas.
+  * **Delayed sending** (optional; Settings, or `agora settings send-delay <secs>`):
+    * Every post, comment, vote, report or mod action waits an independent random delay. The delay is drawn from an exponential distribution (a Poisson process) with the mean you choose, truncated at 270 s to stay inside relays' 5-minute future-skew window.
+    * The event is signed with the planned send time as `created_at` and is sent only then. The browser UI sends in the background; the CLI sends on its next `sync` or `outbox flush`.
+    * It *does* hide when you actually acted from anyone who sees the event, and it smears session timing across personas, so bursts of activity from one person no longer line up across personas.
+    * It does *not* defeat an adversary watching both your network uplink and the relay at the moment of sending. That end-to-end correlation is outside Tor's threat model too, and defeating it would need constant-rate cover traffic, which Agora doesn't do.
+    * *Proof:* `agora-e2e/tests/privacy_modes.rs`. Nothing reaches the relay before the scheduled time, `created_at` equals the send time, and delivery still happens.
+  * Residual risk: a relay that sees one persona's circuit reconnect at the same moments as another's can still correlate them over long periods; delayed sending makes this much weaker but not impossible. Use separate devices or Tor instances for high-risk personas.
 * **Timestamp spoofing:**
   * Relays reject `created_at` more than 5 minutes in the future.
   * Relays reject events older than 48 h before the key was first seen at that relay. This stops fake account age.
@@ -56,6 +62,7 @@
   * **Residual:**
     * Pixels and audio samples are not re-encoded, so image or video content, sensor noise or a voice can still identify someone.
     * AAC fill and data-stream elements inside audio frames are not parsed. They are audio-bitstream internals, not container metadata.
+    * **"Remove sound from videos"** (per post, or as a default) drops every audio track in the sandbox and zeroes its samples. This removes both the voice and that last unparsed audio channel. *Proof:* `privacy_modes.rs` uploads a real H.264 + AAC video; ffprobe finds no audio stream in what the relay serves, and the video still decodes.
     * Never post originals you've shared elsewhere.
 * **Links:** No link previews are fetched. Links are shown, never auto-loaded. Tracking parameters (utm_*, fbclid, gclid, …) and fragments are removed, and URLs carrying credentials are rejected. Hosts are shown in their punycode form, which exposes IDN homographs.
 * **Plugins and themes:**

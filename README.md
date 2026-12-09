@@ -109,6 +109,8 @@ Shortened ids work wherever they're unambiguous, so you don't have to type the f
 | appeal a removal | `agora appeal <community-id> <mod-action-id> "why it should be restored"` |
 | see what moderators did | `agora mod log <community-id>` |
 | save mobile data | `agora settings data-saver on` (images aren't downloaded automatically; smaller cache) |
+| hide when I'm actually active | Settings → Delayed sending, or `agora settings send-delay 90` (each action is sent after a random delay) |
+| post a video without its sound | tick "Remove sound from videos", or `agora post … --strip-audio` |
 | change the look | Settings → Theme (light, dark, high contrast, sepia) and accent colour |
 | re-rank my feed with a plugin | Settings → Ranking plugins → upload a `.wasm` file (sandboxed: no network, files or keys) |
 | hide or boost things in my feed | write rules in a text file (e.g. `hide if title contains "spoiler"`), then `agora settings rules myrules.txt` |

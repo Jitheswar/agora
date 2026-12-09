@@ -132,7 +132,7 @@ impl Ui {
         let nav = format!(concat!("<nav><a href=\"/\">Communities</a><a href=\"/saved\">Saved</a><a href=\"/settings\">Settings</a>",
             "<form class=inline method=post action=\"/persona\">{}<input type=hidden name=back value=\"/\"><select name=persona aria-label=persona>{}</select><button>use</button></form>",
             "<form class=inline method=post action=\"/sync\">{}<input type=hidden name=back value=\"/\"><button title=\"fetch new posts over Tor\">sync</button></form>{}</nav>"),
-            self.csrf(), opts, self.csrf(), if pending > 0 { format!("<span class=warn>{pending} unsent</span>") } else { String::new() });
+            self.csrf(), opts, self.csrf(), if pending > 0 { format!("<span class=warn>{pending} waiting to send</span>") } else { String::new() });
         Html(shell(title, &nav, &body)).into_response()
     }
 
@@ -352,6 +352,7 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
         "<input type=hidden name=community value=\"{}\"><label>Title<input name=title required maxlength=300></label>",
         "<label>Text<textarea name=body rows=5></textarea></label><label>Link (optional)<input name=link placeholder=\"https://…\"></label>",
         "<label>Images / GIF / MP4 video (optional; location and camera data are removed before upload)<input type=file name=image multiple accept=\"image/png,image/jpeg,image/gif,image/webp,video/mp4\"></label>",
+        "<label class=row><input type=checkbox name=strip_audio value=1> Remove sound from videos (strongest privacy: no voice, no hidden audio data)</label>",
         "<button>Post</button></form></details>"), ui.csrf(), c));
     Ok(ui.page(&st.charter.name, b).await)
 }
@@ -549,10 +550,12 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
         "<label class=row><input type=checkbox name=data_saver value=1{}> Data saver: don't load images or video unless I tap them</label>",
         "<label class=row><input type=checkbox name=show_removed value=1{}> Show text of removed posts (marked as removed)</label>",
         "<label>Wait before a different persona posts (seconds, randomized; makes your personas harder to link)<input type=number min=0 max=3600 name=persona_switch_secs value={}></label>",
+        "<label>Delayed sending: average random delay before each post, comment or vote is sent (seconds, 0 = off, up to 270). Hides when you were actually active.<input type=number min=0 max=270 name=send_delay value={}></label>",
+        "<label class=row><input type=checkbox name=strip_audio value=1{}> Remove sound from videos I upload</label>",
         "<label>Feed rules (one per line, e.g. <code>hide if title contains \"spoiler\"</code>, <code>boost 2 if has_media</code>)<textarea name=rules rows=4>{}</textarea></label>",
         "<label>Theme<select name=web_theme>{}</select></label>",
         "<label>Accent colour (optional)<input name=web_accent placeholder=\"#3b5bdb\" pattern=\"#[0-9a-fA-F]{{6}}\" value=\"{}\"></label>",
-        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, esc(&s.rules),
+        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, s.send_delay_mean_secs, chk(s.strip_audio), esc(&s.rules),
         THEMES.iter().map(|t| format!("<option{}>{}</option>", if t.0 == s.web_theme { " selected" } else { "" }, t.0)).collect::<String>(),
         esc(s.web_accent.as_deref().unwrap_or("")));
     b.push_str("<div class=card><h2>Ranking plugins</h2><p class=muted>Plugins are small WebAssembly programs that re-rank your feed on this device. They run in a sandbox with no access to the network, files, clock or your keys, and with strict time and memory limits; they can only return a score multiplier or “hide”.</p><ul class=list>");
@@ -611,7 +614,11 @@ async fn new_post(State(ui): State<Arc<Ui>>, mut mp: Multipart) -> R {
     if title.is_empty() { return Err(bad("a title is required")); }
     let link = Some(field(&f, "link").trim()).filter(|l| !l.is_empty());
     let mut a = ui.a.lock().await;
-    let r = a.post(ui.me(), c, title, field(&f, "body"), link, &files).await?;
+    let keep = a.store.data.settings.strip_audio;
+    if field(&f, "strip_audio") == "1" { a.store.data.settings.strip_audio = true; }
+    let r = a.post(ui.me(), c, title, field(&f, "body"), link, &files).await;
+    a.store.data.settings.strip_audio = keep;
+    let r = r?;
     a.save()?;
     Ok(Redirect::to(&format!("/p/{}", r.event.id)).into_response())
 }
@@ -714,6 +721,8 @@ async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     a.store.data.settings.data_saver = field(&f, "data_saver") == "1";
     a.store.data.settings.show_removed = field(&f, "show_removed") == "1";
     if let Ok(s) = field(&f, "persona_switch_secs").parse::<u64>() { a.store.data.settings.persona_switch_secs = s.min(3600); }
+    if let Ok(d) = field(&f, "send_delay").parse::<u64>() { a.store.data.settings.send_delay_mean_secs = d.min(agora_client::app::MAX_SEND_DELAY_SECS); }
+    a.store.data.settings.strip_audio = field(&f, "strip_audio") == "1";
     let th = field(&f, "web_theme");
     if THEMES.iter().any(|t| t.0 == th) { a.store.data.settings.web_theme = th.to_string(); }
     let acc = field(&f, "web_accent").trim();
@@ -731,6 +740,14 @@ pub async fn serve(a: Agora, port: u16, persona: u32) -> anyhow::Result<()> {
     println!("Press Ctrl-C to stop.");
     use std::io::Write as _;
     std::io::stdout().flush()?;
+    // Background sender for delayed-send mode (and retries of anything pending).
+    let bg = ui.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if let Ok(mut a) = bg.a.try_lock() { if a.outbox_len() > 0 { let _ = a.flush_outbox().await; } }
+        }
+    });
     let app = router(ui.clone());
     axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
     ui.a.lock().await.save()?;

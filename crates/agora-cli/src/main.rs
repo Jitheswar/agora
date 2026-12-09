@@ -48,7 +48,7 @@ enum Cmd {
     /// Show a post and its comment tree.
     Show { post: String },
     /// Use --body - to read the body from stdin (keeps it out of shell history).
-    Post { community: String, #[arg(long)] title: String, #[arg(long, default_value = "")] body: String, #[arg(long)] link: Option<String>, #[arg(long)] image: Vec<PathBuf> },
+    Post { community: String, #[arg(long)] title: String, #[arg(long, default_value = "")] body: String, #[arg(long)] link: Option<String>, #[arg(long)] image: Vec<PathBuf>, /** Remove sound from attached videos */ #[arg(long)] strip_audio: bool },
     /// TEXT "-" reads from stdin.
     Comment { parent: String, text: String },
     Vote { target: String, #[arg(value_parser = ["up", "down", "clear"])] dir: String },
@@ -119,6 +119,10 @@ enum SettingsCmd {
     ShowRemoved { #[arg(value_parser = ["on", "off"])] state: String },
     /// Seconds (randomized) to wait before a different persona may publish (default 20).
     PersonaSwitchDelay { secs: u64 },
+    /// Delayed sending: mean random delay per event in seconds (0 = off, max effective 270).
+    SendDelay { secs: u64 },
+    /// Remove audio tracks from uploaded videos by default.
+    StripAudio { #[arg(value_parser = ["on", "off"])] state: String },
 }
 
 fn passphrase(confirm: bool) -> Result<Vec<u8>> {
@@ -156,6 +160,10 @@ impl Out {
 fn short(h: &str) -> &str { &h[..12.min(h.len())] }
 
 fn report(r: &agora_client::app::PublishReport) {
+    if let Some(t) = r.scheduled_at {
+        println!("{} scheduled: sends in ~{}s (delayed-send mode). Keep 'agora ui' running, or run 'agora outbox flush' after that.", short(&r.event.id.to_hex()), t.saturating_sub(agora_proto::model::unix_now()));
+        return;
+    }
     println!("{} accepted by {}/{} relays", short(&r.event.id.to_hex()), r.accepted(), r.results.len());
     for (u, res) in &r.results { if !matches!(res, agora_client::pool::RelayResult::Accepted(_)) { println!("  {u}: {res:?}"); } }
 }
@@ -259,7 +267,8 @@ async fn main() -> Result<()> {
                 println!("{}{} {} {}", "  ".repeat(n.depth.min(20)), o.p("meta", &format!("[{} {:+.1}]", short(&n.id.to_hex()), n.score)), o.p("meta", short(&n.author.to_hex())), strip_controls(&n.body));
             }
         }
-        Cmd::Post { community, title, body, link, image } => {
+        Cmd::Post { community, title, body, link, image, strip_audio } => {
+            if strip_audio { a.store.data.settings.strip_audio = true; }
             let c = id(&a, &community)?;
             let body = stdin_if_dash(body)?;
             let files = image.iter().map(std::fs::read).collect::<std::io::Result<Vec<_>>>()?;
@@ -329,7 +338,7 @@ async fn main() -> Result<()> {
                 println!("{}", path.display());
             }
         }
-        Cmd::Outbox(OutboxCmd::Status) => println!("{} pending", a.outbox_len()),
+        Cmd::Outbox(OutboxCmd::Status) => println!("{} pending ({} waiting for their scheduled time)", a.outbox_len(), a.scheduled_len()),
         Cmd::Outbox(OutboxCmd::Flush) => { let (s, l) = a.flush_outbox().await?; println!("{s} delivered, {l} pending"); }
         Cmd::Settings(s) => match s {
             SettingsCmd::DataSaver { state } => a.set_data_saver(state == "on")?,
@@ -339,6 +348,8 @@ async fn main() -> Result<()> {
             SettingsCmd::Trust { pubkey } => a.trust_key(pk(&pubkey)?)?,
             SettingsCmd::ShowRemoved { state } => { a.store.data.settings.show_removed = state == "on"; a.save()?; }
             SettingsCmd::PersonaSwitchDelay { secs } => { a.store.data.settings.persona_switch_secs = secs; a.save()?; }
+            SettingsCmd::SendDelay { secs } => { a.store.data.settings.send_delay_mean_secs = secs.min(agora_client::app::MAX_SEND_DELAY_SECS); a.save()?; }
+            SettingsCmd::StripAudio { state } => { a.store.data.settings.strip_audio = state == "on"; a.save()?; }
         },
     }
     a.save()?;

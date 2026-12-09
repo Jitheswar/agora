@@ -4,7 +4,7 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 
 ## Tests: `cargo test --workspace`
 
-105 passed, 0 failed, including the real-Tor onion-service failover test. That test runs by default when `tor` is installed; set AGORA_SKIP_TOR=1 to skip it offline. 3 tests are ignored: they are corpus and seed generators.
+112 passed, 0 failed, including the real-Tor onion-service failover test. That test runs by default when `tor` is installed; set AGORA_SKIP_TOR=1 to skip it offline. 3 tests are ignored: they are corpus and seed generators.
 
 | suite | proves |
 |---|---|
@@ -14,6 +14,7 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 | `agora-e2e/tests/leak_audit.rs` | The real `agora` binary runs a full session under an LD_PRELOAD shim (`tools/leakcheck`): init, create, post with an image, sync, feed, persona switch, comment, vote, media download. Result: **11 connections, all to the SOCKS port; 0 DNS lookups.** |
 | `agora-e2e/tests/web_ui.rs` | The browser UI end to end: login token, session cookie, Host/CSRF/Origin rejection, CSP and other headers, posting with an image over multipart, serving the sanitized image, comments, votes, saving, moderation, data saver, XSS escaping, no external references. Also checks that media loads by hash from community servers when the post's URL is dead. |
 | `agora-e2e/tests/leak_audit.rs` (UI) | A full `agora ui` session in Tor mode under the LD_PRELOAD shim. Result: **every outbound connection goes to the SOCKS port; 0 DNS lookups.** |
+| `agora-e2e/tests/privacy_modes.rs` | Delayed sending: nothing reaches the relay before the scheduled time, `created_at` equals the send time, delivery still happens, and delays are exponential and bounded. Audio removal: a real H.264 + AAC upload comes back from the relay with no audio stream and still decodes. |
 | `agora-e2e/tests/no_sockets.rs` | Static check: no crate outside `agora-net` opens outbound sockets, resolves names, or depends on an HTTP client. The one allowlisted line is the media sandbox's escape probe, which must be denied. |
 | `agora-relay/tests/redteam_relay.rs` | Relay-side PoW, anti-backdating, rate limits, the duplicate throttle, and the query deadline. |
 | `agora-media` | Metadata removal (EXIF/GPS/XMP/ICC; MP4 boxes, timestamps, SEI, GPS/telemetry tracks, unreferenced mdat bytes; a real ffmpeg/x264 file still decodes after scrubbing), sandbox escape attempts killed by seccomp, Landlock enforcement, and hash-list matching. |
@@ -77,4 +78,4 @@ Residual risks are documented in THREAT_MODEL.md.
 
 ## Signed release
 
-`scripts/release.sh` built and signed v0.1.0, and `agora-release verify` checks it against the key in RELEASES.md. It is published as a GitHub release with SHA256SUMS and SHA256SUMS.sig.
+`scripts/release.sh` built and signed v0.1.1, and `agora-release verify` checks it against the key in RELEASES.md. It is published as a GitHub release with SHA256SUMS and SHA256SUMS.sig.

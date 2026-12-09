@@ -54,9 +54,17 @@ fn handle() -> Vec<u8> {
     if payload.len() as u64 > limits.max_input_bytes {
         return encode_error(&MediaError::TooLarge);
     }
-    let opts = |unlink| SanitizeOpts { unlink, max_output_dim: (dim != 0).then_some(dim) };
+    let max_output_dim = (dim != 0).then_some(dim);
     let result = match op {
-        1 | 2 => sanitize(payload, &limits, opts(op == 2)).map(|s| encode_sanitized(&s)),
+        1 | 2 => sanitize(payload, &limits, SanitizeOpts { unlink: op == 2, max_output_dim, strip_audio: false }).map(|s| encode_sanitized(&s)),
+        // Flags byte first: bit 0 unlink, bit 1 strip_audio; other bits must be zero.
+        5 => match payload.split_first() {
+            Some((&flags, media)) if flags & !0b11 == 0 => {
+                let opts = SanitizeOpts { unlink: flags & 1 != 0, max_output_dim, strip_audio: flags & 2 != 0 };
+                sanitize(media, &limits, opts).map(|s| encode_sanitized(&s))
+            }
+            _ => Err(MediaError::Sandbox("bad sanitize flags".into())),
+        },
         3 => perceptual_hash(payload, &limits).map(|h| {
             let mut v = vec![0u8];
             v.extend_from_slice(&h.to_be_bytes());

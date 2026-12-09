@@ -32,7 +32,7 @@ mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod lockdown;
 
-pub use clean::check_clean;
+pub use clean::{check_clean, check_clean_with, CheckOpts};
 pub use error::MediaError;
 pub use kind::{sniff, MediaKind};
 pub use limits::Limits;
@@ -58,6 +58,9 @@ pub struct SanitizeOpts {
     /// Downscale images so that neither dimension exceeds this value (aspect ratio preserved).
     /// Ignored for MP4.
     pub max_output_dim: Option<u32>,
+    /// MP4 only: remove every audio track (see [`mp4::Mp4Options::strip_audio`]). The output then
+    /// passes [`check_clean_with`] with [`CheckOpts::require_no_audio`]. Ignored for images.
+    pub strip_audio: bool,
 }
 
 /// Result of [`sanitize`].
@@ -87,7 +90,8 @@ pub struct Sanitized {
 ///   non-audio/video tracks (GPS telemetry, subtitles, timecode, …) and unreferenced `mdat` bytes
 ///   are zeroed. Nothing is moved, so offsets stay valid and the output has exactly the input's
 ///   length. Only H.264/HEVC video and AAC audio are accepted; other codecs, encryption, external
-///   data references and fragmented MP4 fail with [`MediaError::UnsupportedFeature`]. See [`mp4`].
+///   data references and fragmented MP4 fail with [`MediaError::UnsupportedFeature`]. With
+///   [`SanitizeOpts::strip_audio`] every audio track is removed as well. See [`mp4`].
 ///
 /// The output always passes [`check_clean`].
 pub fn sanitize(bytes: &[u8], limits: &Limits, opts: SanitizeOpts) -> Result<Sanitized, MediaError> {
@@ -97,7 +101,7 @@ pub fn sanitize(bytes: &[u8], limits: &Limits, opts: SanitizeOpts) -> Result<San
     let kind = sniff(bytes).ok_or(MediaError::Unsupported)?;
     match kind {
         MediaKind::Mp4 => {
-            let out = mp4::sanitize(bytes)?;
+            let out = mp4::sanitize_with(bytes, &mp4::Mp4Options { strip_audio: opts.strip_audio })?;
             Ok(Sanitized { bytes: out.bytes, kind: MediaKind::Mp4, width: out.width, height: out.height })
         }
         _ => raster::sanitize(bytes, kind, limits, opts),
