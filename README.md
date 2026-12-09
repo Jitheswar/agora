@@ -14,7 +14,7 @@ Agora is like Reddit: you join communities, post text, links, images, GIFs and v
 * 🔑 **Don't lose your identity.** A recovery kit plus a short code, or pieces split between friends or devices. No email, no phone, no cloud.
 * 🤖 **Bots don't win.** Ranking happens on *your* device. It gives more weight to established, trusted members and treats a swarm of coordinated bots as a single voice. Our attack simulations show spam floods, vote brigades and fake report campaigns all fail.
 
-> **Status:** early software (v0.1.x). Three ways to use it: a private page in your web browser (`agora ui`), a native desktop app (`agora-desktop`, see [DESKTOP](docs/DESKTOP.md)), or the terminal. A C library (`agora-ffi`, see [MOBILE](docs/MOBILE.md)) lets phone apps embed the same core, but there is no phone app yet. Linux x86-64 binaries are signed and published; ARM64 builds compile but haven't been run on phones.
+> **Status:** early software (v0.2.0). Three ways to use it: a private page in your web browser (`agora ui`), a native desktop app (`agora-desktop`, see [DESKTOP](docs/DESKTOP.md)), or the terminal. A C library (`agora-ffi`, see [MOBILE](docs/MOBILE.md)) lets phone apps embed the same core, but there is no phone app yet. Signed Linux x86-64 binaries (including `agora-desktop`) are published; ARM64 builds compile but haven't been run on phones.
 
 ---
 
