@@ -35,7 +35,18 @@ CREATE TABLE IF NOT EXISTS blocked_blobs(sha256 TEXT PRIMARY KEY, reason TEXT, a
 CREATE TABLE IF NOT EXISTS hashlist_exact(sha256 TEXT PRIMARY KEY, source TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hashlist_phash(phash INTEGER NOT NULL, source TEXT);
 CREATE TABLE IF NOT EXISTS screening_hits(at INTEGER, kind TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, event_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
 ";
+
+/// Kinds indexed for NIP-50 search (public, discovery-relevant content).
+const SEARCHABLE: &[u32] = &[agora_proto::kinds::POST, agora_proto::kinds::COMMUNITY_GENESIS, agora_proto::kinds::DIRECTORY, agora_proto::kinds::STARTER_PACK];
+
+/// Turn untrusted search text into a safe FTS5 query: quoted terms OR-ed together.
+pub fn fts_query(q: &str) -> Option<String> {
+    let terms = agora_proto::filter::search_terms(q);
+    if terms.is_empty() { return None; }
+    Some(terms.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR "))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Insert { Stored, Duplicate }
@@ -52,6 +63,19 @@ impl Db {
         let path = dir.join("relay.sqlite3");
         let w = open(&path)?;
         w.execute_batch(SCHEMA)?;
+        // Backfill the search index for databases created before it existed.
+        let indexed: i64 = w.query_row("SELECT count(*) FROM fts", [], |r| r.get(0))?;
+        if indexed == 0 {
+            let kinds = SEARCHABLE.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",");
+            let rows: Vec<(Vec<u8>, String)> = {
+                let mut st = w.prepare(&format!("SELECT id, json FROM events WHERE deleted=0 AND kind IN ({kinds})"))?;
+                let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                r.collect::<rusqlite::Result<_>>()?
+            };
+            for (id, js) in rows {
+                if let Ok(ev) = Event::from_json(&js) { w.execute("INSERT INTO fts(text, event_id) VALUES(?,?)", params![agora_proto::filter::searchable_text(&ev), id])?; }
+            }
+        }
         let epoch = Instant::now();
         let mut readers = Vec::new();
         for _ in 0..4 {
@@ -126,6 +150,23 @@ impl Db {
                 }
             }
             tx.execute("INSERT OR IGNORE INTO pubkeys(pubkey, first_received) VALUES(?,?)", params![&ev.pubkey.0[..], now as i64])?;
+            if SEARCHABLE.contains(&ev.kind) {
+                tx.execute("INSERT INTO fts(text, event_id) VALUES(?,?)", params![agora_proto::filter::searchable_text(ev), &ev.id.0[..]])?;
+            }
+            // Replaceable objects: only the latest per (author, kind, d) stays visible.
+            if agora_proto::kinds::REPLACEABLE.contains(&ev.kind) {
+                if let Some(d) = ev.tag("d") {
+                    let ids: Vec<(Vec<u8>, i64)> = {
+                        let mut st = tx.prepare_cached("SELECT e.id, e.created_at FROM events e JOIN tags t ON t.event_id=e.id AND t.name='d' AND t.value=? WHERE e.pubkey=? AND e.kind=? AND e.deleted=0")?;
+                        let r = st.query_map(params![d, &ev.pubkey.0[..], ev.kind as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        r.collect::<rusqlite::Result<_>>()?
+                    };
+                    // newest created_at wins; ties: lowest id (same rule as clients)
+                    if let Some(best) = ids.iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0.clone()) {
+                        for (id, _) in ids.iter().filter(|x| x.0 != best) { tx.execute("UPDATE events SET deleted=1 WHERE id=?", [id])?; }
+                    }
+                }
+            }
             if ev.kind == agora_proto::kinds::DELETION {
                 for id in agora_proto::model::deletion_targets(ev) {
                     tx.execute("UPDATE events SET deleted=1 WHERE id=? AND pubkey=?", params![&id.0[..], &ev.pubkey.0[..]])?;
@@ -158,6 +199,12 @@ impl Db {
                 args.push(c.to_string().into());
                 args.extend(vals.iter().map(|v| v.clone().into()));
             }
+            if let Some(q) = &f.search {
+                match fts_query(q) {
+                    Some(m) => { sql.push_str(" AND e.id IN (SELECT event_id FROM fts WHERE fts MATCH ?)"); args.push(m.into()); }
+                    None => sql.push_str(" AND 0"),
+                }
+            }
             let limit = f.limit.unwrap_or(default_limit).min(agora_proto::limits::MAX_LIMIT);
             sql.push_str(" ORDER BY e.created_at DESC LIMIT ?");
             args.push((limit as i64).into());
@@ -188,6 +235,32 @@ impl Db {
     }
     pub fn allow_community(&self, id: &EventId) -> rusqlite::Result<()> {
         self.with_writer(|c| c.execute("DELETE FROM denied_communities WHERE id=?", [&id.0[..]]).map(|_| ()))
+    }
+    /// Bytes used by the database file (pages in use).
+    pub fn db_bytes(&self) -> rusqlite::Result<u64> {
+        self.with_reader(1000, |c| {
+            let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let free: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            Ok(((pages - free).max(0) * size) as u64)
+        })
+    }
+    pub fn blob_bytes(&self) -> rusqlite::Result<u64> {
+        self.with_reader(5000, |c| c.query_row("SELECT coalesce(sum(size),0) FROM blobs", [], |r| r.get::<_, i64>(0)).map(|v| v.max(0) as u64))
+    }
+    /// Import a hash list file's lines (exact sha256 or 16-hex pHash). Returns new entries.
+    pub fn import_hashes(&self, exact: &[String], phash: &[u64], source: &str) -> rusqlite::Result<usize> {
+        self.with_writer(|c| {
+            let tx = c.transaction()?;
+            let mut n = 0;
+            for h in exact { n += tx.execute("INSERT OR IGNORE INTO hashlist_exact VALUES(?,?)", params![h, source])?; }
+            for p in phash {
+                let exists: bool = tx.query_row("SELECT 1 FROM hashlist_phash WHERE phash=?", [*p as i64], |_| Ok(())).optional()?.is_some();
+                if !exists { tx.execute("INSERT INTO hashlist_phash VALUES(?,?)", params![*p as i64, source])?; n += 1; }
+            }
+            tx.commit()?;
+            Ok(n)
+        })
     }
     pub fn stats(&self) -> rusqlite::Result<serde_json::Value> {
         self.with_reader(5000, |c| {

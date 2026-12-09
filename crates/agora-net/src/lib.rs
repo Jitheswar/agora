@@ -13,6 +13,7 @@
 //! the WebSocket and HTTP layers above it are transport-agnostic.
 pub mod http;
 pub mod socks;
+pub mod tor;
 pub mod ws;
 
 use std::future::Future;

@@ -1,0 +1,34 @@
+# Agora community node: relay + Blossom mirror + hash-list hook + Tor onion service.
+# Install: copy agora-relay and agora-media-worker to /usr/local/bin, install tor,
+#   useradd --system --home /var/lib/agora-node agora
+#   cp deploy/agora-node.service /etc/systemd/system/ && systemctl enable --now agora-node
+# The onion address is printed in the journal and stored in /var/lib/agora-node/node.json.
+[Unit]
+Description=Agora community node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=agora
+Group=agora
+StateDirectory=agora-node
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/agora-relay node up --dir /var/lib/agora-node
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/agora-node
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

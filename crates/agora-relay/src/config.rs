@@ -15,7 +15,20 @@ pub struct Config {
     pub pow: Pow,
     pub time: TimePolicy,
     pub media: Media,
+    pub storage: Storage,
 }
+
+/// Disk caps. When the event database is full, only governance events (charters,
+/// moderation, appeals, deletions) are still accepted, so communities can migrate.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    /// Max event database size in MiB (0 = unlimited).
+    pub max_db_mb: u64,
+    /// Max total media (Blossom) size in MiB (0 = unlimited).
+    pub max_media_mb: u64,
+}
+impl Default for Storage { fn default() -> Self { Self { max_db_mb: 8 * 1024, max_media_mb: 32 * 1024 } } }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,12 +81,22 @@ pub struct Media {
     /// Max Hamming distance for a perceptual-hash list match.
     pub phash_distance: u32,
     pub max_concurrent_jobs: usize,
+    /// Directory of operator hash lists, (re)imported at start and every 10 minutes:
+    /// *.sha256 files (one lowercase SHA-256 per line) and *.phash files (16 hex digits per line).
+    pub hashlist_dir: Option<PathBuf>,
+    /// Optional screening hook: a local program run for every upload, e.g.
+    /// ["/usr/local/bin/screen", "--strict"]. It gets the blob on stdin and
+    /// AGORA_SHA256 / AGORA_MIME / AGORA_PHASH in its environment. Exit 0 = allow,
+    /// exit 1 = reject; anything else (or a timeout) rejects if screen_fail_closed.
+    pub screen_command: Vec<String>,
+    pub screen_timeout_secs: u64,
+    pub screen_fail_closed: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self { listen: "127.0.0.1:7777".into(), data_dir: "./agora-relay-data".into(), public_url: "http://127.0.0.1:7777".into(), name: "agora relay".into(),
-            limits: Limits::default(), pow: Pow::default(), time: TimePolicy::default(), media: Media::default() }
+            limits: Limits::default(), pow: Pow::default(), time: TimePolicy::default(), media: Media::default(), storage: Storage::default() }
     }
 }
 impl Default for Limits {
@@ -90,7 +113,7 @@ impl Default for TimePolicy {
     fn default() -> Self { Self { max_future_secs: 300, max_backdate_secs: 48 * 3600 } }
 }
 impl Default for Media {
-    fn default() -> Self { Self { enabled: true, max_upload_bytes: 50 << 20, uploads_per_hour_per_pubkey: 30, worker_path: None, worker_timeout_secs: 30, phash_distance: 6, max_concurrent_jobs: 4 } }
+    fn default() -> Self { Self { enabled: true, max_upload_bytes: 50 << 20, uploads_per_hour_per_pubkey: 30, worker_path: None, worker_timeout_secs: 30, phash_distance: 6, max_concurrent_jobs: 4, hashlist_dir: None, screen_command: vec![], screen_timeout_secs: 20, screen_fail_closed: true } }
 }
 
 impl Config {

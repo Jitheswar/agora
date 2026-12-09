@@ -13,6 +13,8 @@ pub struct Policy {
     pk_limiter: Keyed<PubKey>,
     new_pk_limiter: Keyed<PubKey>,
     global: Mutex<Bucket>,
+    /// (checked at, db bytes): the database size, refreshed at most every 5 s.
+    db_size: Mutex<(u64, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +38,7 @@ impl Policy {
             pk_limiter: Keyed::per_minute(l.pubkey_events_per_min),
             new_pk_limiter: Keyed::per_hour(l.new_pubkey_events_per_hour),
             global: Mutex::new(Bucket::full(l.global_events_per_sec as f64)),
+            db_size: Mutex::new((0, 0)),
             db, cfg,
         }
     }
@@ -44,6 +47,15 @@ impl Policy {
         let p = &self.cfg.pow;
         let base = match kind { REPORT => p.report_bits, APPEAL => p.appeal_bits, COMMUNITY_GENESIS => p.genesis_bits, _ => p.base_bits };
         if new_key { base.max(p.new_key_bits) } else { base }
+    }
+
+    /// True when the event database has reached its configured cap.
+    pub fn storage_full(&self, now: u64) -> bool {
+        let cap = self.cfg.storage.max_db_mb.saturating_mul(1 << 20);
+        if cap == 0 { return false; }
+        let mut g = self.db_size.lock().unwrap_or_else(|p| p.into_inner());
+        if now.saturating_sub(g.0) >= 5 || g.0 == 0 { if let Ok(b) = self.db.db_bytes() { *g = (now, b); } }
+        g.1 >= cap
     }
 
     pub fn ingest(&self, ev: &Event, now: u64) -> Outcome {
@@ -71,6 +83,9 @@ impl Policy {
         }
         if !self.pk_limiter.take(&ev.pubkey) { return reject("rate-limited", "slow down"); }
         if is_new && !self.new_pk_limiter.take(&ev.pubkey) { return reject("rate-limited", "new keys are limited; try later"); }
+        if self.storage_full(now) && !matches!(ev.kind, COMMUNITY_GENESIS | CHARTER_REVISION | CHARTER_ENDORSE | MOD_ACTION | APPEAL | DELETION) {
+            return reject("blocked", "relay storage is full; try the community's other relays");
+        }
         if let Some(fp) = content_fingerprint(ev) {
             match self.db.note_content(&fp, &ev.pubkey, now) {
                 Ok(copies) if copies >= self.cfg.limits.max_duplicate_copies => return reject("blocked", "duplicate content flood"),

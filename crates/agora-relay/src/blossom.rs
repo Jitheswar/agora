@@ -34,6 +34,8 @@ pub struct MediaState {
     pub jobs: tokio::sync::Semaphore,
     pub uploads: Keyed<PubKey>,
     phash: RwLock<(i64, Vec<u64>)>,
+    /// Bytes of stored blobs (approximate; recomputed at start).
+    pub bytes: std::sync::atomic::AtomicU64,
 }
 
 impl MediaState {
@@ -42,7 +44,7 @@ impl MediaState {
         std::fs::create_dir_all(&dir)?;
         let worker = match &cfg.media.worker_path { Some(p) => Some(p.clone()), None => agora_media::worker_path().ok() };
         if cfg.media.enabled && worker.is_none() { anyhow::bail!("media enabled but agora-media-worker not found; set media.worker_path"); }
-        Ok(Self { dir, worker, jobs: tokio::sync::Semaphore::new(cfg.media.max_concurrent_jobs.max(1)), uploads: Keyed::per_hour(cfg.media.uploads_per_hour_per_pubkey), phash: RwLock::new((-1, vec![])) })
+        Ok(Self { dir, worker, jobs: tokio::sync::Semaphore::new(cfg.media.max_concurrent_jobs.max(1)), uploads: Keyed::per_hour(cfg.media.uploads_per_hour_per_pubkey), phash: RwLock::new((-1, vec![])), bytes: Default::default() })
     }
 }
 
@@ -117,6 +119,7 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         Ok(Err(agora_media::MediaError::MetadataPresent(m))) => return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, &format!("metadata present ({m}); strip before upload")),
         _ => return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "malformed or unsupported media"),
     }
+    let mut phash: Option<u64> = None;
     if kind != MediaKind::Mp4 {
         let list = phash_list(&st);
         if !list.is_empty() {
@@ -125,12 +128,21 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
                 Ok(Ok(WorkerOutput::PerceptualHash(h))) => h,
                 _ => return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "malformed media"),
             };
+            phash = Some(h);
             let d = cfg.media.phash_distance;
             if list.iter().any(|x| agora_media::hamming(*x, h) <= d) {
                 record_hit(&st, "perceptual");
                 return err(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, "upload rejected by server policy");
             }
         }
+    }
+    if !crate::screening::run_hook(&cfg.media, &body, &sha, kind.mime(), phash).await {
+        record_hit(&st, "hook");
+        return err(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, "upload rejected by server policy");
+    }
+    let cap = cfg.storage.max_media_mb.saturating_mul(1 << 20);
+    if cap > 0 && st.media.bytes.load(std::sync::atomic::Ordering::Relaxed) + body.len() as u64 > cap {
+        return err(StatusCode::INSUFFICIENT_STORAGE, "media storage full; try another mirror");
     }
     let path = st.media.dir.join(&sha);
     let tmp = st.media.dir.join(format!(".tmp-{sha}-{}", rand_suffix()));
@@ -140,7 +152,8 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     }
     let db = st.policy.db.clone();
     let (sha3, mime, size) = (sha.clone(), kind.mime().to_string(), body.len() as i64);
-    let _ = tokio::task::spawn_blocking(move || db.with_writer(|c| c.execute("INSERT OR IGNORE INTO blobs VALUES(?,?,?,?,?)", params![sha3, size, mime, now as i64, &pk.0[..]]))).await;
+    let added = tokio::task::spawn_blocking(move || db.with_writer(|c| c.execute("INSERT OR IGNORE INTO blobs VALUES(?,?,?,?,?)", params![sha3, size, mime, now as i64, &pk.0[..]]))).await.ok().and_then(|r| r.ok()).unwrap_or(0);
+    if added > 0 { st.media.bytes.fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed); }
     let desc = serde_json::json!({
         "url": format!("{}/{}.{}", cfg.public_url.trim_end_matches('/'), sha, ext(kind)),
         "sha256": sha, "size": body.len(), "type": kind.mime(), "uploaded": now,

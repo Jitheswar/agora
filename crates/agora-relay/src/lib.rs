@@ -4,7 +4,9 @@ pub mod blossom;
 pub mod config;
 pub mod db;
 pub mod policy;
+pub mod node;
 pub mod ratelimit;
+pub mod screening;
 pub mod ws;
 
 use agora_proto::Event;
@@ -22,14 +24,16 @@ pub struct AppState {
     pub live: tokio::sync::broadcast::Sender<Arc<Event>>,
     pub conns: Arc<AtomicUsize>,
     pub media: blossom::Shared,
+    pub started: std::time::Instant,
 }
 
 impl AppState {
     pub fn new(cfg: config::Config) -> anyhow::Result<Self> {
         let db = db::Db::open(&cfg.data_dir)?;
         let media = Arc::new(blossom::MediaState::new(&cfg)?);
+        media.bytes.store(db.blob_bytes().unwrap_or(0), Ordering::Relaxed);
         let (live, _) = tokio::sync::broadcast::channel(4096);
-        Ok(Self { policy: Arc::new(policy::Policy::new(cfg, db)), live, conns: Arc::new(AtomicUsize::new(0)), media })
+        Ok(Self { policy: Arc::new(policy::Policy::new(cfg, db)), live, conns: Arc::new(AtomicUsize::new(0)), media, started: std::time::Instant::now() })
     }
 }
 
@@ -40,7 +44,7 @@ fn nip11(st: &AppState) -> serde_json::Value {
         "description": "Agora community relay (Nostr + Blossom).",
         "software": "agora-relay",
         "version": env!("CARGO_PKG_VERSION"),
-        "supported_nips": [1, 9, 11, 13, 18, 22, 25, 56],
+        "supported_nips": [1, 9, 11, 13, 18, 22, 25, 50, 56],
         "limitation": {
             "max_message_length": c.limits.max_message_bytes,
             "max_subscriptions": c.limits.max_subs_per_conn,
@@ -72,10 +76,36 @@ async fn root(State(st): State<AppState>, headers: HeaderMap, ws: Option<WebSock
     (StatusCode::OK, "agora relay\n").into_response()
 }
 
+/// Health check for operators and supervisors (systemd, containers). Public numbers only.
+async fn health(State(st): State<AppState>) -> Response {
+    let p = st.policy.clone();
+    let r = tokio::task::spawn_blocking(move || -> rusqlite::Result<serde_json::Value> {
+        let s = p.db.stats()?;
+        let now = agora_proto::model::unix_now();
+        Ok(serde_json::json!({ "events": s["events"], "blobs": s["blobs"], "db_bytes": p.db.db_bytes()?, "storage_full": p.storage_full(now) }))
+    }).await;
+    match r {
+        Ok(Ok(mut v)) => {
+            let c = &st.policy.cfg;
+            v["status"] = "ok".into();
+            v["version"] = env!("CARGO_PKG_VERSION").into();
+            v["uptime_secs"] = st.started.elapsed().as_secs().into();
+            v["media_bytes"] = st.media.bytes.load(Ordering::Relaxed).into();
+            v["max_db_bytes"] = c.storage.max_db_mb.saturating_mul(1 << 20).into();
+            v["max_media_bytes"] = c.storage.max_media_mb.saturating_mul(1 << 20).into();
+            v["media"] = (c.media.enabled && st.media.worker.is_some()).into();
+            v["connections"] = st.conns.load(Ordering::Relaxed).into();
+            ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], v.to_string()).into_response()
+        }
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "{\"status\":\"error\"}").into_response(),
+    }
+}
+
 pub fn router(st: AppState) -> Router {
     let max_upload = st.policy.cfg.media.max_upload_bytes;
     Router::new()
         .route("/", get(root))
+        .route("/health", get(health))
         .route("/upload", put(blossom::upload).layer(axum::extract::DefaultBodyLimit::max(max_upload)))
         .route("/:name", get(blossom::get_blob).head(blossom::get_blob).delete(blossom::delete_blob))
         .with_state(st)
@@ -85,7 +115,22 @@ pub fn router(st: AppState) -> Router {
 pub async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
+    let hl = cfg.media.hashlist_dir.clone();
     let st = AppState::new(cfg)?;
+    if let Some(dir) = hl {
+        let db = st.policy.db.clone();
+        tokio::spawn(async move {
+            loop {
+                let (db2, d2) = (db.clone(), dir.clone());
+                match tokio::task::spawn_blocking(move || screening::import_dir(&db2, &d2)).await {
+                    Ok(Ok(n)) if n > 0 => tracing::warn!("imported {n} new hash-list entries"),
+                    Ok(Err(e)) => tracing::warn!("hash-list import failed: {e}"),
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+        });
+    }
     println!("listening on {addr}");
     axum::serve(listener, router(st)).await?;
     Ok(())

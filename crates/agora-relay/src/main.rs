@@ -31,6 +31,9 @@ enum Cmd {
         #[command(subcommand)]
         op: Admin,
     },
+    /// One-command community node: relay + media mirror + hash-list hook + Tor onion service.
+    #[command(subcommand)]
+    Node(NodeCmd),
     /// Print a torrc snippet that publishes this relay as an onion service with PoW DoS defenses.
     Torrc {
         #[arg(long)]
@@ -38,6 +41,46 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:7777")]
         target: String,
     },
+}
+
+#[derive(Subcommand)]
+enum NodeCmd {
+    /// Create the node directory if needed, then run it (Ctrl-C to stop).
+    Up {
+        #[arg(long, default_value = "agora-node")]
+        dir: PathBuf,
+        #[command(flatten)]
+        init: InitArgs,
+        /// Local test node without Tor (reachable from this machine only).
+        #[arg(long)]
+        no_tor: bool,
+        #[arg(long, default_value = "tor")]
+        tor_bin: String,
+    },
+    /// Only create the node directory (config, torrc, hashlists/).
+    Init { #[arg(long, default_value = "agora-node")] dir: PathBuf, #[command(flatten)] init: InitArgs },
+    /// Show node health and usage (works while it runs).
+    Status { #[arg(long, default_value = "agora-node")] dir: PathBuf },
+}
+
+#[derive(clap::Args)]
+struct InitArgs {
+    #[arg(long, default_value = "agora community node")]
+    name: String,
+    #[arg(long, default_value_t = 7777)]
+    port: u16,
+    /// Event database cap (MiB).
+    #[arg(long, default_value_t = 4096)]
+    max_db_mb: u64,
+    /// Media storage cap (MiB).
+    #[arg(long, default_value_t = 16384)]
+    max_media_mb: u64,
+    /// Tor bandwidth cap in KiB/s (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    bandwidth_kib: u64,
+}
+impl InitArgs {
+    fn opts(&self) -> agora_relay::node::InitOpts { agora_relay::node::InitOpts { name: self.name.clone(), port: self.port, max_db_mb: self.max_db_mb, max_media_mb: self.max_media_mb, bandwidth_kib: self.bandwidth_kib } }
 }
 
 #[derive(Subcommand)]
@@ -105,6 +148,18 @@ fn main() -> anyhow::Result<()> {
             tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(agora_relay::serve(cfg))
         }
         Cmd::Admin { data_dir, op } => admin(data_dir, op),
+        Cmd::Node(n) => match n {
+            NodeCmd::Up { dir, init, no_tor, tor_bin } => {
+                if agora_relay::node::init(&dir, &init.opts())? { println!("created {}", dir.display()); }
+                tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(agora_relay::node::run(&dir, !no_tor, &tor_bin))
+            }
+            NodeCmd::Init { dir, init } => {
+                let created = agora_relay::node::init(&dir, &init.opts())?;
+                println!("{} {}", if created { "created" } else { "already exists:" }, dir.display());
+                Ok(())
+            }
+            NodeCmd::Status { dir } => { println!("{}", serde_json::to_string_pretty(&agora_relay::node::status(&dir)?)?); Ok(()) }
+        },
         Cmd::Torrc { hs_dir, target } => {
             println!("HiddenServiceDir {}\nHiddenServicePort 80 {target}\n# Onion-service proof-of-work DoS defense (tor >= 0.4.8)\nHiddenServicePoWDefensesEnabled 1\nHiddenServicePoWQueueRate 250\nHiddenServicePoWQueueBurst 2500\n# Introduction-point rate limiting\nHiddenServiceEnableIntroDoSDefense 1\nHiddenServiceEnableIntroDoSRatePerSec 25\nHiddenServiceEnableIntroDoSBurstPerSec 200\nHiddenServiceMaxStreams 64\nHiddenServiceMaxStreamsCloseCircuit 1", hs_dir.display());
             Ok(())
