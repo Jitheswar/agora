@@ -1,0 +1,12 @@
+[package]
+name = "agora-sim"
+description = "Red-team simulations of Agora's anti-spam / anti-astroturf defenses."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+agora-proto = { path = "../agora-proto" }
+agora-core = { path = "../agora-core" }
+rand = { workspace = true }

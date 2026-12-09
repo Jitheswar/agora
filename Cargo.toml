@@ -8,6 +8,7 @@ members = [
   "crates/agora-net",
   "crates/agora-client",
   "crates/agora-e2e",
+  "crates/agora-sim",
 ]
 
 [workspace.package]
@@ -26,6 +27,16 @@ thiserror = "1"
 anyhow = "1"
 zeroize = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+
+# Tests and simulations exercise crypto/ranking hot loops; optimise them even in dev.
+[profile.dev.package.agora-core]
+opt-level = 3
+[profile.dev.package.agora-sim]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.k256]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

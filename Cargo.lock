@@ -142,6 +142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agora-sim"
+version = "0.1.0"
+dependencies = [
+ "agora-core",
+ "agora-proto",
+ "rand 0.8.8",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

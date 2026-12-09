@@ -6,16 +6,22 @@
 //!    over ramp_days. Age comes from a relay-quorum anchor computed by the client
 //!    (relays reject backdated events), so it cannot be spoofed by timestamps.
 //!    Downvotes need an older account (down_min_age_days).
-//! 2. Earned trust. Seeds (the viewer, the community's moderators, keys the
-//!    viewer explicitly trusts) have trust 1. Trust then flows ONLY from seeds,
-//!    along upvote edges voter -> author, split over each voter's out-degree
-//!    (EigenTrust-style). An aged but unendorsed account only has a small
-//!    baseline, and sybil rings that upvote each other gain nothing because
-//!    baseline trust never propagates.
+//! 2. Earned trust = personalized PageRank from the seeds (the viewer, the
+//!    community's moderators, keys the viewer explicitly trusts) over upvote
+//!    edges voter -> author. Mass only flows out of accounts in proportion to
+//!    their age factor (fresh keys transmit nothing; the rest teleports back to
+//!    the seeds), so trust can only originate at the seeds. Scores are
+//!    normalised by the number of reached accounts, so a typical endorsed member
+//!    has earned trust ~1 regardless of community size; a sybil ring that is not
+//!    endorsed by reached accounts gets exactly 0, and one careless endorsement
+//!    leaks at most damping/(1-damping) times that single edge's share.
+//!    Unendorsed but aged accounts keep a small baseline.
 //! 3. Unearned compression. Per item, the summed baseline weight of all
 //!    unendorsed voters is compressed (linear up to a knee, then logarithmic),
 //!    so 1000 sleeper accounts are worth a few voices, while ordering among
 //!    items voted on only by newcomers is preserved (compression is monotone).
+//!    Unendorsed DOWNvotes saturate at down_cap voices in total: all of them
+//!    together act like ~one coordinated group, so they cannot bury content.
 //! 4. Coordinated-cluster dampening (~1 voice per group). Voters are scanned in
 //!    descending trust; each joins the most similar existing leader (IDF-weighted
 //!    cosine over identical (item, direction) votes, boosted when votes are close
@@ -36,21 +42,24 @@ pub struct Params {
     pub ramp_days: f64,
     pub down_min_age_days: f64,
     pub baseline: f64,
-    pub beta: f64,
+    /// PageRank damping (probability of following an upvote edge).
+    pub damping: f64,
     pub iterations: usize,
-    pub min_outdeg: f64,
     pub sim_threshold: f64,
     pub min_common: usize,
     pub time_tau_secs: f64,
     pub time_floor: f64,
     pub unearned_knee: f64,
+    /// Unearned DOWNvotes are compressed harder and saturate: burying needs earned trust.
+    pub down_knee: f64,
+    pub down_cap: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Self {
-            min_age_days: 1.0, ramp_days: 14.0, down_min_age_days: 3.0, baseline: 0.2, beta: 0.6, iterations: 20,
-            min_outdeg: 3.0, sim_threshold: 0.5, min_common: 3, time_tau_secs: 900.0, time_floor: 0.6, unearned_knee: 2.0,
+            min_age_days: 1.0, ramp_days: 14.0, down_min_age_days: 3.0, baseline: 0.2, damping: 0.7, iterations: 40,
+            sim_threshold: 0.5, min_common: 3, time_tau_secs: 900.0, time_floor: 0.6, unearned_knee: 2.0, down_knee: 1.0, down_cap: 3.0,
         }
     }
 }
@@ -86,7 +95,7 @@ pub struct Tally {
 impl Tally { pub fn net(&self) -> f64 { self.up - self.down } }
 
 #[derive(Clone, Debug)]
-struct Acct { trust: f64, base: f64, age_f: f64, down_f: f64, seed: bool, cluster: u32 }
+struct Acct { trust: f64, base: f64, age_f: f64, down_f: f64, seed: bool, cluster: u32, leader: bool }
 
 #[derive(Clone, Debug)]
 pub struct TrustModel {
@@ -111,34 +120,48 @@ impl TrustModel {
             let age_f = if seed { 1.0 } else { clamp01((age - p.min_age_days) / p.ramp_days) };
             let down_f = if seed || age >= p.down_min_age_days { 1.0 } else { 0.0 };
             let base = if seed { 0.0 } else { p.baseline * age_f };
-            accts.insert(*k, Acct { trust: if seed { 1.0 } else { base }, base, age_f, down_f, seed, cluster: 0 });
+            accts.insert(*k, Acct { trust: if seed { 1.0 } else { base }, base, age_f, down_f, seed, cluster: 0, leader: true });
         }
 
-        // ---- earned trust propagation over upvote edges
-        let mut edges: HashMap<(PubKey, PubKey), f64> = HashMap::new();
-        let mut outdeg: HashMap<PubKey, f64> = HashMap::new();
+        // ---- earned trust: personalized PageRank over upvote edges
+        let idx: HashMap<PubKey, usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let n = keys.len();
+        let mut w: HashMap<(usize, usize), f64> = HashMap::new();
         for v in votes.iter().filter(|v| v.dir > 0 && v.voter != v.author) {
-            *edges.entry((v.voter, v.author)).or_default() += 1.0;
-            *outdeg.entry(v.voter).or_default() += 1.0;
+            *w.entry((idx[&v.voter], idx[&v.author])).or_default() += 1.0;
         }
-        let edges: Vec<(PubKey, PubKey, f64)> = { let mut e: Vec<_> = edges.into_iter().map(|((a, b), c)| (a, b, c)).collect(); e.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1))); e };
-        for _ in 0..p.iterations {
-            let mut inflow: HashMap<PubKey, f64> = HashMap::new();
-            for (v, x, c) in &edges {
-                let a = &accts[v];
-                let earned = if a.seed { 1.0 } else { (a.trust - a.base).max(0.0) };
-                if earned <= 0.0 { continue; }
-                *inflow.entry(*x).or_default() += earned * c / outdeg[v].max(p.min_outdeg);
+        let mut out_w = vec![0.0f64; n];
+        for ((a, _), c) in &w { out_w[*a] += c; }
+        let mut edges: Vec<(usize, usize, f64)> = w.into_iter().map(|((a, b), c)| (a, b, c / out_w[a])).collect();
+        edges.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+        let age_f: Vec<f64> = keys.iter().map(|k| accts[k].age_f).collect();
+        let seed_idx: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| accts[*k].seed).map(|(i, _)| i).collect();
+        let mut earned = vec![0.0f64; n];
+        if !seed_idx.is_empty() {
+            let s = 1.0 / seed_idx.len() as f64;
+            let mut r = vec![0.0f64; n];
+            for i in &seed_idx { r[*i] = s; }
+            for _ in 0..p.iterations {
+                let mut next = vec![0.0f64; n];
+                let mut teleport = 1.0 - p.damping;
+                for i in 0..n {
+                    // mass an account does not pass on (no upvotes, or too young) returns to the seeds
+                    let passes = if out_w[i] > 0.0 { age_f[i] } else { 0.0 };
+                    teleport += p.damping * r[i] * (1.0 - passes);
+                }
+                for (a, b, f) in &edges { next[*b] += p.damping * r[*a] * age_f[*a] * f; }
+                for i in &seed_idx { next[*i] += teleport * s; }
+                let delta: f64 = next.iter().zip(&r).map(|(x, y)| (x - y).abs()).sum();
+                r = next;
+                if delta < 1e-12 { break; }
             }
-            let mut delta: f64 = 0.0;
-            for (k, a) in accts.iter_mut() {
-                if a.seed { continue; }
-                let e = inflow.get(k).copied().unwrap_or(0.0);
-                let t = a.age_f * (p.baseline + p.beta * e).min(1.0);
-                delta = delta.max((t - a.trust).abs());
-                a.trust = t;
-            }
-            if delta < 1e-9 { break; }
+            let reached = r.iter().filter(|x| **x > 1e-15).count().max(1) as f64;
+            for i in 0..n { earned[i] = clamp01(r[i] * reached); }
+        }
+        for (i, k) in keys.iter().enumerate() {
+            let a = accts.get_mut(k).expect("known");
+            if a.seed { continue; }
+            a.trust = (a.base + a.age_f * earned[i]).min(1.0);
         }
 
         // ---- coordinated-cluster detection (leader clustering)
@@ -188,7 +211,9 @@ impl TrustModel {
                     l
                 }
             };
-            accts.get_mut(v).expect("voter known").cluster = cid;
+            let a = accts.get_mut(v).expect("voter known");
+            a.cluster = cid;
+            a.leader = joined.is_none();
         }
         // Non-voters (authors only) get unique cluster ids.
         let mut next = leaders.len() as u32;
@@ -204,8 +229,16 @@ impl TrustModel {
     pub fn age_factor(&self, k: &PubKey) -> f64 { self.accts.get(k).map_or(0.0, |a| a.age_f) }
     pub fn cluster(&self, k: &PubKey) -> Option<u32> { self.accts.get(k).map(|a| a.cluster) }
     pub fn cluster_size(&self, k: &PubKey) -> usize { self.cluster(k).and_then(|c| self.cluster_sizes.get(&c)).copied().unwrap_or(1) }
-    /// True if k was absorbed into another account's cluster.
-    pub fn is_absorbed(&self, k: &PubKey) -> bool { self.cluster_size(k) > 1 }
+    /// True if k was absorbed into a stronger account's cluster (k's votes are
+    /// counted only where no stronger cluster member voted the same way).
+    pub fn is_absorbed(&self, k: &PubKey) -> bool { self.accts.get(k).map_or(false, |a| !a.leader) }
+    /// Number of distinct clusters among the given keys (voices).
+    pub fn voices<'a>(&self, keys: impl IntoIterator<Item = &'a PubKey>) -> usize {
+        let mut s: Vec<u32> = keys.into_iter().filter_map(|k| self.cluster(k)).collect();
+        s.sort_unstable();
+        s.dedup();
+        s.len()
+    }
 
     fn compress(&self, x: f64) -> f64 {
         let k = self.params.unearned_knee;
@@ -236,7 +269,9 @@ impl TrustModel {
         }
         t.earned_up = eu;
         t.up = eu + self.compress(bu);
-        t.down = ed + self.compress(bd);
+        let p = &self.params;
+        let bd = if bd <= p.down_knee { bd } else { (p.down_knee + (bd / p.down_knee).ln()).min(p.down_cap) };
+        t.down = ed + bd;
         t
     }
 }
