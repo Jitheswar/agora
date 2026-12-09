@@ -9,6 +9,7 @@ members = [
   "crates/agora-client",
   "crates/agora-e2e",
   "crates/agora-sim",
+  "crates/agora-cli",
 ]
 
 [workspace.package]

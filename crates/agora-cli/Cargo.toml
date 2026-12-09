@@ -1,0 +1,20 @@
+[package]
+name = "agora-cli"
+description = "Agora command-line client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agora"
+path = "src/main.rs"
+
+[dependencies]
+agora-proto = { path = "../agora-proto" }
+agora-core = { path = "../agora-core" }
+agora-client = { path = "../agora-client" }
+tokio.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"

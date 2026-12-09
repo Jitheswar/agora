@@ -13,7 +13,7 @@ pub fn workspace_root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join(
 pub fn build_bins() -> PathBuf {
     BUILD.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let st = Command::new(cargo).current_dir(workspace_root()).args(["build", "-q", "-p", "agora-relay", "-p", "agora-media", "--bins"]).status().expect("cargo build");
+        let st = Command::new(cargo).current_dir(workspace_root()).args(["build", "-q", "-p", "agora-relay", "-p", "agora-media", "-p", "agora-cli", "--bins"]).status().expect("cargo build");
         assert!(st.success(), "building binaries failed");
     });
     workspace_root().join("target/debug")
@@ -111,4 +111,123 @@ pub fn png_with_metadata(w: u32, h: u32, seed: u8) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &z);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+
+/// A private Tor client publishing onion services (real Tor network).
+pub struct TorProc { pub socks: std::net::SocketAddr, pub onions: Vec<String>, child: Child, pub dir: PathBuf }
+
+impl TorProc {
+    /// targets: local ports to publish, each as its own onion service on port 80.
+    pub fn start(dir: &Path, targets: &[u16]) -> Self {
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap(); }
+        let socks_port = free_port();
+        let mut rc = format!("DataDirectory {}\nSocksPort 127.0.0.1:{socks_port} IsolateSOCKSAuth\nLog notice file {}\n", dir.join("data").display(), dir.join("tor.log").display());
+        for (i, p) in targets.iter().enumerate() {
+            let hs = dir.join(format!("hs{i}"));
+            std::fs::create_dir_all(&hs).unwrap();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&hs, std::fs::Permissions::from_mode(0o700)).unwrap(); }
+            rc.push_str(&format!("HiddenServiceDir {}\nHiddenServicePort 80 127.0.0.1:{p}\nHiddenServicePoWDefensesEnabled 1\n", hs.display()));
+        }
+        std::fs::write(dir.join("torrc"), rc).unwrap();
+        let child = Command::new("tor").arg("-f").arg(dir.join("torrc")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("tor binary");
+        let t = Instant::now();
+        loop {
+            let log = std::fs::read_to_string(dir.join("tor.log")).unwrap_or_default();
+            if log.contains("Bootstrapped 100%") { break; }
+            assert!(t.elapsed() < Duration::from_secs(180), "tor did not bootstrap:\n{log}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let onions = (0..targets.len()).map(|i| std::fs::read_to_string(dir.join(format!("hs{i}/hostname"))).unwrap().trim().to_string()).collect();
+        TorProc { socks: ([127, 0, 0, 1], socks_port).into(), onions, child, dir: dir.to_path_buf() }
+    }
+}
+impl Drop for TorProc { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+impl RelayProc {
+    /// Start with an explicit public URL (e.g. the onion address).
+    pub fn start_public(dir: &Path, port: u16, public_url: &str) -> Self {
+        std::fs::create_dir_all(dir).unwrap();
+        let config = dir.join("relay.toml");
+        std::fs::write(&config, TEST_CONFIG).unwrap();
+        let mut r = RelayProc { port, dir: dir.to_path_buf(), child: None, config };
+        r.restart_with_url(Some(public_url));
+        r
+    }
+    pub fn restart_with_url(&mut self, url: Option<&str>) {
+        let bins = build_bins();
+        let public = url.map(String::from).unwrap_or_else(|| self.http());
+        let child = Command::new(bins.join("agora-relay"))
+            .args(["serve", "--listen", &format!("127.0.0.1:{}", self.port), "--data-dir"]).arg(self.dir.join("data"))
+            .args(["--public-url", &public, "--config"]).arg(&self.config)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn relay");
+        self.child = Some(child);
+        let t = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(20), "relay did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A recording SOCKS5 proxy (RFC 1928/1929) that maps fake hostnames to local
+/// ports. Lets tests prove the client never resolves names itself and uses
+/// distinct SOCKS credentials (=> Tor circuits) per persona.
+pub mod fake_socks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Debug)]
+    pub struct Conn { pub user: String, pub host: String, pub port: u16, pub atyp: u8 }
+
+    pub async fn spawn(map: HashMap<String, u16>) -> (std::net::SocketAddr, Arc<Mutex<Vec<Conn>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (log2, map) = (log.clone(), Arc::new(map));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let (log, map) = (log2.clone(), map.clone());
+                tokio::spawn(async move {
+                    let mut b = [0u8; 2];
+                    if s.read_exact(&mut b).await.is_err() { return; }
+                    let mut m = vec![0u8; b[1] as usize];
+                    s.read_exact(&mut m).await.unwrap();
+                    assert!(m.contains(&2), "client must offer username/password auth");
+                    s.write_all(&[5, 2]).await.unwrap();
+                    let mut v = [0u8; 2];
+                    s.read_exact(&mut v).await.unwrap();
+                    let mut user = vec![0u8; v[1] as usize];
+                    s.read_exact(&mut user).await.unwrap();
+                    let mut pl = [0u8; 1];
+                    s.read_exact(&mut pl).await.unwrap();
+                    let mut pass = vec![0u8; pl[0] as usize];
+                    s.read_exact(&mut pass).await.unwrap();
+                    s.write_all(&[1, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let atyp = h[3];
+                    let host = match atyp {
+                        3 => { let mut n = [0u8; 1]; s.read_exact(&mut n).await.unwrap(); let mut hb = vec![0u8; n[0] as usize]; s.read_exact(&mut hb).await.unwrap(); String::from_utf8(hb).unwrap() }
+                        1 => { let mut ip = [0u8; 4]; s.read_exact(&mut ip).await.unwrap(); std::net::Ipv4Addr::from(ip).to_string() }
+                        _ => { let mut ip = [0u8; 16]; s.read_exact(&mut ip).await.unwrap(); std::net::Ipv6Addr::from(ip).to_string() }
+                    };
+                    let mut pb = [0u8; 2];
+                    s.read_exact(&mut pb).await.unwrap();
+                    let port = u16::from_be_bytes(pb);
+                    log.lock().unwrap().push(Conn { user: String::from_utf8_lossy(&user).into(), host: host.clone(), port, atyp });
+                    let Some(local) = map.get(&host) else { let _ = s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await; return; };
+                    let Ok(mut up) = tokio::net::TcpStream::connect(("127.0.0.1", *local)).await else { let _ = s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await; return; };
+                    s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                });
+            }
+        });
+        (addr, log)
+    }
 }
