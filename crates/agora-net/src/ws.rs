@@ -10,9 +10,7 @@ pub async fn connect(t: &dyn Transport, url: &str, isolation: &str, max_message:
     let ep = endpoint(url)?;
     if !url.starts_with("ws://") && !url.starts_with("wss://") { return Err(NetError::Url("relay url must be ws:// or wss://".into())); }
     let s = connect_endpoint(t, &ep, isolation).await?;
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(max_message);
-    cfg.max_frame_size = Some(max_message);
+    let cfg = WebSocketConfig { max_message_size: Some(max_message), max_frame_size: Some(max_message), ..Default::default() };
     let (ws, _resp) = tokio_tungstenite::client_async_with_config(url, s, Some(cfg)).await.map_err(|e| NetError::Ws(e.to_string()))?;
     Ok(ws)
 }

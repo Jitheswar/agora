@@ -61,7 +61,7 @@ impl Policy {
         let first = match self.db.first_received(&ev.pubkey) { Ok(f) => f, Err(e) => return reject("error", e) };
         let anchor = first.unwrap_or(now).min(now);
         if ev.created_at + t.max_backdate_secs < anchor { return reject("invalid", "created_at too old for this key"); }
-        let is_new = first.map_or(true, |f| now.saturating_sub(f) < self.cfg.pow.new_key_secs);
+        let is_new = first.is_none_or(|f| now.saturating_sub(f) < self.cfg.pow.new_key_secs);
         let need = self.required_pow(ev.kind, is_new);
         let have = pow::difficulty(&ev.id, &ev.tags);
         if have < need { return reject("pow", format!("difficulty {have} < {need}")); }

@@ -103,6 +103,9 @@ pub struct FeedItem {
 pub struct ThreadNode { pub id: EventId, pub author: PubKey, pub parent: EventId, pub body: String, pub depth: usize, pub score: f64, pub removed: bool, pub created_at: u64 }
 
 fn now() -> u64 { model::unix_now() }
+
+/// Never mine more than this, whatever a relay advertises (~16M hashes).
+pub const MAX_POW_BITS: u32 = 24;
 fn rand_below(n: u64) -> u64 { if n == 0 { 0 } else { rand::Rng::gen_range(&mut rand::rngs::OsRng, 0..=n) } }
 
 impl Agora {
@@ -173,7 +176,8 @@ impl Agora {
         if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(30), fut).await {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body) {
                 let p = &v["agora"]["pow"];
-                let g = |k: &str, d: u32| p[k].as_u64().map(|x| x.min(32) as u32).unwrap_or(d);
+                // A hostile relay could demand absurd work to burn the device's CPU: cap it.
+                let g = |k: &str, d: u32| p[k].as_u64().map(|x| x.min(MAX_POW_BITS as u64) as u32).unwrap_or(d);
                 pol = PowPolicy { base: g("base", pol.base), new_key: g("new_key", pol.new_key), new_key_secs: p["new_key_secs"].as_u64().unwrap_or(pol.new_key_secs), report: g("report", pol.report), appeal: g("appeal", pol.appeal), genesis: g("genesis", pol.genesis) };
                 self.pow_cache.insert(relay.to_string(), pol);
             }
@@ -206,6 +210,16 @@ impl Agora {
         self.store.insert(ev.clone(), None, now(), true);
         self.store.data.outbox.push(OutboxItem { event: ev.clone(), pending: relays, iso: p.iso.clone(), attempts: 0 });
         self.save()?;
+        // Timing correlation: if a DIFFERENT persona published recently, wait a
+        // randomized gap so a relay can't link personas by back-to-back activity.
+        let gap = self.store.data.settings.persona_switch_secs;
+        if let Some((last_p, last_t)) = self.store.data.last_publish {
+            let since = now().saturating_sub(last_t);
+            if last_p != persona && gap > 0 && since < gap {
+                tokio::time::sleep(Duration::from_secs(gap - since) + Duration::from_millis(rand_below(gap * 1000))).await;
+            }
+        }
+        self.store.data.last_publish = Some((persona, now()));
         let jitter = rand_below(self.store.data.settings.publish_jitter_ms);
         if jitter > 0 { tokio::time::sleep(Duration::from_millis(jitter)).await; }
         let results = self.flush_one(ev.id).await;
@@ -326,8 +340,12 @@ impl Agora {
                 if in_window && !got.contains(&cached.ev.id) { pushes.push((r.clone(), cached.ev.clone())); }
             }
         }
+        // Own events go out on their persona's own circuit; pushing several personas'
+        // events over one shared connection would let the relay link them.
+        let mine: HashMap<PubKey, String> = self.personas().into_iter().filter_map(|p| self.persona(p.index).ok().map(|r| (p.pubkey, r.iso.clone()))).collect();
         for (r, ev) in pushes {
-            if let RelayResult::Accepted(_) = self.pool.publish_one(&r, &ev, &self.repair_iso).await {
+            let iso = mine.get(&ev.pubkey).cloned().unwrap_or_else(|| self.repair_iso.clone());
+            if let RelayResult::Accepted(_) = self.pool.publish_one(&r, &ev, &iso).await {
                 rep.repaired += 1;
                 if let Some(cc) = self.store.data.events.get_mut(&ev.id) { cc.relays.insert(r); }
             }
@@ -409,7 +427,7 @@ impl Agora {
         let mut out = HashSet::new();
         for d in self.events_of_kind(c, DELETION) {
             for id in model::deletion_targets(d) {
-                if self.store.get(&id).map_or(false, |t| t.ev.pubkey == d.pubkey) { out.insert(id); }
+                if self.store.get(&id).is_some_and(|t| t.ev.pubkey == d.pubkey) { out.insert(id); }
             }
         }
         out
@@ -424,7 +442,8 @@ impl Agora {
         for e in self.events_of_kind(c, COMMENT) {
             if let Ok(cm) = model::parse_comment(e) { if !ms.is_hidden(&cm.id, &cm.author) && !deleted.contains(&cm.id) { *comments.entry(cm.root).or_default() += 1; } }
         }
-        let mut posts: HashMap<EventId, (Post, Option<(EventId, PubKey, EventId)>, u64)> = HashMap::new();
+        type Via = Option<(EventId, PubKey, EventId)>;
+        let mut posts: HashMap<EventId, (Post, Via, u64)> = HashMap::new();
         for e in self.events_of_kind(c, POST) {
             if let Ok(p) = model::parse_post(e) { if p.community == *c { posts.insert(p.id, (p, None, self.effective_ts(e))); } }
         }

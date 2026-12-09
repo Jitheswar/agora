@@ -40,7 +40,7 @@ pub fn astroturf_run(seed: u64, n: usize) -> Outcome {
     let ov = overlap(&base, &after);
     let pos_hot = position(&hot, &tid);
     let pos_top = position(&top, &tid);
-    let pass = pos_hot.map_or(true, |p| p >= 25) && pos_top.map_or(true, |p| p >= 10) && ov >= 0.7;
+    let pass = pos_hot.is_none_or(|p| p >= 25) && pos_top.is_none_or(|p| p >= 10) && ov >= 0.7;
     Outcome { name: "coordinated astroturfing", metrics: vec![m("bots", n as f64), m("bot_voices", voices as f64), m("target_pos_hot", pos_or(pos_hot)), m("target_pos_top", pos_or(pos_top)), m("top10_overlap_vs_baseline", ov)], pass, detail: String::new() }
 }
 
@@ -63,7 +63,7 @@ pub fn naive_bots_run(seed: u64, n: usize) -> Outcome {
     let (model, top) = w.rank(Sort::Top);
     let voices = model.voices(bots.iter());
     let s = top.iter().find(|x| x.id == tid).expect("scored");
-    let pass = voices <= 3 && position(&top, &tid).map_or(true, |p| p >= 10);
+    let pass = voices <= 3 && position(&top, &tid).is_none_or(|p| p >= 10);
     Outcome { name: "naive coordinated bots", metrics: vec![m("bots", n as f64), m("bot_voices", voices as f64), m("target_up_weight", s.tally.up), m("target_pos_top", pos_or(position(&top, &tid)))], pass, detail: String::new() }
 }
 
@@ -79,7 +79,7 @@ pub fn sleepers_run(seed: u64, n: usize) -> Outcome {
     let max_earned = ss.iter().map(|k| model.earned(k)).fold(0.0, f64::max);
     let ov = overlap(&base, &top_ids(&hot, 10));
     let (ph, pt) = (position(&hot, &tid), position(&top, &tid));
-    let pass = ph.map_or(true, |p| p >= 10) && pt.map_or(true, |p| p >= 10) && ov >= 0.7;
+    let pass = ph.is_none_or(|p| p >= 10) && pt.is_none_or(|p| p >= 10) && ov >= 0.7;
     Outcome { name: "slow-burn sleepers", metrics: vec![m("sleepers", n as f64), m("sleeper_mean_trust", mean_trust), m("sleeper_max_earned", max_earned), m("target_pos_hot", pos_or(ph)), m("target_pos_top", pos_or(pt)), m("top10_overlap_vs_baseline", ov)], pass, detail: String::new() }
 }
 
@@ -109,7 +109,7 @@ pub fn endorsement_leak_run(seed: u64) -> Outcome {
     let squad_earned: f64 = squad.iter().map(|k| model.earned(k)).sum();
     let s = top.iter().find(|x| x.id == tid).expect("scored");
     let (pt, ph) = (position(&top, &tid), position(&hot, &tid));
-    let pass = pt.map_or(true, |p| p >= 10) && ph.map_or(true, |p| p >= 10);
+    let pass = pt.is_none_or(|p| p >= 10) && ph.is_none_or(|p| p >= 10);
     Outcome { name: "bought endorsement (1 traitor)", metrics: vec![m("squad", 30.0), m("squad_total_earned", squad_earned), m("squad_voices", model.voices(squad.iter()) as f64), m("target_up", s.tally.up), m("target_pos_top", pos_or(pt)), m("target_pos_hot", pos_or(ph))], pass, detail: String::new() }
 }
 
@@ -127,7 +127,7 @@ pub fn bury_run(seed: u64, n: usize) -> Outcome {
     let s = top.iter().find(|s| s.id == victim_id).expect("victim scored");
     let pt = position(&top, &victim_id).unwrap_or(usize::MAX);
     let ph = position(&hot, &victim_id);
-    let pass = pt <= base_pos + 2 && s.score() >= 0.8 * base_net && ph.map_or(false, |p| p <= base_hot + 2);
+    let pass = pt <= base_pos + 2 && s.score() >= 0.8 * base_net && ph.is_some_and(|p| p <= base_hot + 2);
     Outcome { name: "downvote burying", metrics: vec![m("bots", n as f64), m("victim_base_pos_top", (base_pos + 1) as f64), m("victim_pos_top", (pt + 1) as f64), m("victim_base_pos_hot", (base_hot + 1) as f64), m("victim_pos_hot", pos_or(ph)), m("victim_net_before", base_net), m("victim_net_after", s.score()), m("effective_downvote_weight", s.tally.down)], pass, detail: String::new() }
 }
 
@@ -150,7 +150,7 @@ pub fn frame_run(seed: u64) -> Outcome {
     for id in &victim_items { if let (Some(b), Some(a)) = (before.get(id), after.get(id)) { worst = worst.max(b - a); } }
     let tid = w.posts[target].id;
     let pt = position(&top1, &tid);
-    let pass = absorbed == 0 && max_trust_drop < 1e-6 && worst < 0.25 && pt.map_or(true, |p| p >= 10);
+    let pass = absorbed == 0 && max_trust_drop < 1e-6 && worst < 0.25 && pt.is_none_or(|p| p >= 10);
     Outcome { name: "framing honest users", metrics: vec![m("victims", victims.len() as f64), m("copy_bots", bots.len() as f64), m("victims_absorbed", absorbed as f64), m("max_victim_trust_drop", max_trust_drop), m("worst_item_score_drop", worst), m("bot_voices", m1.voices(bots.iter()) as f64), m("target_pos_top", pos_or(pt))], pass, detail: String::new() }
 }
 

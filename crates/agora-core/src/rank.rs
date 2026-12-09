@@ -109,7 +109,7 @@ pub fn triage_reports(model: &TrustModel, reports: &[Report]) -> Vec<ReportGroup
     let mut latest: HashMap<(EventId, PubKey), &Report> = HashMap::new();
     for r in reports {
         let k = (r.target, r.reporter);
-        if latest.get(&k).map_or(true, |p| (p.created_at, p.id) < (r.created_at, r.id)) { latest.insert(k, r); }
+        if latest.get(&k).is_none_or(|p| (p.created_at, p.id) < (r.created_at, r.id)) { latest.insert(k, r); }
     }
     let mut by_target: HashMap<EventId, Vec<&Report>> = HashMap::new();
     for r in latest.into_values() { by_target.entry(r.target).or_default().push(r); }

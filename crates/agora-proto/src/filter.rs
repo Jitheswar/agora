@@ -83,7 +83,7 @@ impl Filter {
         for (c, vals) in &self.tags {
             let mut buf = [0u8; 4];
             let name: &str = c.encode_utf8(&mut buf);
-            if !ev.tags.iter().any(|t| t[0] == name && t.get(1).map_or(false, |v| vals.contains(v))) { return false; }
+            if !ev.tags.iter().any(|t| t[0] == name && t.get(1).is_some_and(|v| vals.contains(v))) { return false; }
         }
         true
     }

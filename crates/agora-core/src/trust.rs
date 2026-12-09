@@ -30,9 +30,9 @@
 //!    voted that way.
 //!    Anti-framing property: a member is only absorbed into a leader with trust
 //!    >= its own, and a cluster's per-item contribution is the MAX over members
-//!    who actually voted, so copying an honest user's votes never reduces that
-//!    user's contribution on any item: the honest vote still counts at full weight.
-//!    Seeds are never absorbed.
+//!    > who actually voted, so copying an honest user's votes never reduces that
+//!    > user's contribution on any item: the honest vote still counts at full weight.
+//!    > Seeds are never absorbed.
 use agora_proto::{EventId, PubKey};
 use std::collections::HashMap;
 
@@ -74,7 +74,7 @@ pub fn latest_votes(votes: impl IntoIterator<Item = (agora_proto::model::Vote, u
     for (v, ts) in votes {
         let rec = VoteRec { voter: v.voter, target: v.target, author: v.target_author, dir: v.dir, ts };
         let k = (v.voter, v.target);
-        if m.get(&k).map_or(true, |(t, id, _)| (*t, *id) < (ts, v.id)) { m.insert(k, (ts, v.id, rec)); }
+        if m.get(&k).is_none_or(|(t, id, _)| (*t, *id) < (ts, v.id)) { m.insert(k, (ts, v.id, rec)); }
     }
     let mut out: Vec<VoteRec> = m.into_values().map(|x| x.2).filter(|r| r.dir != 0).collect();
     out.sort_by_key(|r| (r.target, r.voter));
@@ -133,7 +133,7 @@ impl TrustModel {
         let mut out_w = vec![0.0f64; n];
         for ((a, _), c) in &w { out_w[*a] += c; }
         let mut edges: Vec<(usize, usize, f64)> = w.into_iter().map(|((a, b), c)| (a, b, c / out_w[a])).collect();
-        edges.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+        edges.sort_by_key(|x| (x.0, x.1));
         let age_f: Vec<f64> = keys.iter().map(|k| accts[k].age_f).collect();
         let seed_idx: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| accts[*k].seed).map(|(i, _)| i).collect();
         let mut earned = vec![0.0f64; n];
@@ -198,7 +198,7 @@ impl TrustModel {
                     if *cnt < p.min_common { continue; }
                     let lk = &leaders[*l as usize];
                     let sim = similarity(list, &per_voter[lk], &idf2, norm[v], norm[lk], &p);
-                    if sim >= p.sim_threshold && best.map_or(true, |(s, bl)| sim > s || (sim == s && *l < bl)) { best = Some((sim, *l)); }
+                    if sim >= p.sim_threshold && best.is_none_or(|(s, bl)| sim > s || (sim == s && *l < bl)) { best = Some((sim, *l)); }
                 }
                 joined = best.map(|b| b.1);
             }
@@ -225,13 +225,13 @@ impl TrustModel {
 
     pub fn trust(&self, k: &PubKey) -> f64 { self.accts.get(k).map_or(0.0, |a| a.trust) }
     pub fn earned(&self, k: &PubKey) -> f64 { self.accts.get(k).map_or(0.0, |a| if a.seed { 1.0 } else { (a.trust - a.base).max(0.0) }) }
-    pub fn is_seed(&self, k: &PubKey) -> bool { self.accts.get(k).map_or(false, |a| a.seed) }
+    pub fn is_seed(&self, k: &PubKey) -> bool { self.accts.get(k).is_some_and(|a| a.seed) }
     pub fn age_factor(&self, k: &PubKey) -> f64 { self.accts.get(k).map_or(0.0, |a| a.age_f) }
     pub fn cluster(&self, k: &PubKey) -> Option<u32> { self.accts.get(k).map(|a| a.cluster) }
     pub fn cluster_size(&self, k: &PubKey) -> usize { self.cluster(k).and_then(|c| self.cluster_sizes.get(&c)).copied().unwrap_or(1) }
     /// True if k was absorbed into a stronger account's cluster (k's votes are
     /// counted only where no stronger cluster member voted the same way).
-    pub fn is_absorbed(&self, k: &PubKey) -> bool { self.accts.get(k).map_or(false, |a| !a.leader) }
+    pub fn is_absorbed(&self, k: &PubKey) -> bool { self.accts.get(k).is_some_and(|a| !a.leader) }
     /// Number of distinct clusters among the given keys (voices).
     pub fn voices<'a>(&self, keys: impl IntoIterator<Item = &'a PubKey>) -> usize {
         let mut s: Vec<u32> = keys.into_iter().filter_map(|k| self.cluster(k)).collect();

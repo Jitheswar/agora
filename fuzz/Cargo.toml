@@ -1,0 +1,89 @@
+[package]
+name = "agora-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+url = "2"
+agora-proto = { path = "../crates/agora-proto" }
+agora-core = { path = "../crates/agora-core" }
+agora-client = { path = "../crates/agora-client" }
+agora-net = { path = "../crates/agora-net" }
+agora-relay = { path = "../crates/agora-relay" }
+axum = "0.7"
+
+# Not part of the main workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "event_json"
+path = "fuzz_targets/event_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_msg"
+path = "fuzz_targets/client_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_msg"
+path = "fuzz_targets/relay_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filter"
+path = "fuzz_targets/filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plugin"
+path = "fuzz_targets/plugin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "links_theme"
+path = "fuzz_targets/links_theme.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust"
+path = "fuzz_targets/trust.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blossom_auth"
+path = "fuzz_targets/blossom_auth.rs"
+test = false
+doc = false
+bench = false

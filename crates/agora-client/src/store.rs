@@ -60,10 +60,12 @@ pub struct Settings {
     pub theme: Option<String>,
     pub plugins: Vec<PathBuf>,
     pub show_removed: bool,
+    /// Minimum (randomized) gap before a different persona may publish.
+    pub persona_switch_secs: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { data_saver: false, budget_bytes: 64 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false }
+        Self { data_saver: false, budget_bytes: 64 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false, persona_switch_secs: 20 }
     }
 }
 
@@ -79,6 +81,8 @@ pub struct Data {
     pub outbox: Vec<OutboxItem>,
     pub events: HashMap<EventId, Cached>,
     pub settings: Settings,
+    /// (persona, unix time) of the last publish, for the persona-switch delay.
+    pub last_publish: Option<(u32, u64)>,
 }
 
 /// A secret string (hex seed) that is wiped from memory on drop and never printed.
@@ -275,8 +279,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("s.agora-store");
         let kdf = Kdf { mem_kib: 1024, iters: 1 };
-        let mut data = Data::default();
-        data.seed = Secret("SECRETSEED".into());
+        let data = Data { seed: Secret("SECRETSEED".into()), ..Default::default() };
         let s = Store::create(&p, b"pw", kdf, data).unwrap();
         drop(s);
         let raw = std::fs::read(&p).unwrap();

@@ -371,7 +371,7 @@ mod tests {
         let g = genesis(k.public(), 10, &charter(vec![k.public()])).sign(&k).unwrap();
         assert_eq!(parse_genesis(&g).unwrap(), charter(vec![k.public()]));
         let m = MediaRef { sha256: "ab".repeat(32), mime: "image/png".into(), size: 10, dim: Some((2, 3)), urls: vec!["http://a.onion/x".into(), "http://b.onion/x".into()] };
-        let p = post(k.public(), 11, g.id, "Hello", "body", Some("https://example.org"), &[m.clone()]).sign(&k).unwrap();
+        let p = post(k.public(), 11, g.id, "Hello", "body", Some("https://example.org"), std::slice::from_ref(&m)).sign(&k).unwrap();
         let pv = parse_post(&p).unwrap();
         assert_eq!(pv.media, vec![m]);
         assert_eq!(pv.community, g.id);

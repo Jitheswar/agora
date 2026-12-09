@@ -65,7 +65,7 @@ async fn root(State(st): State<AppState>, headers: HeaderMap, ws: Option<WebSock
         let max = st.policy.cfg.limits.max_message_bytes;
         return ws.max_message_size(max).max_frame_size(max).on_upgrade(move |s| ws::handle(s, st));
     }
-    let wants_info = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).map_or(false, |a| a.contains("application/nostr+json"));
+    let wants_info = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("application/nostr+json"));
     if wants_info {
         return ([(header::CONTENT_TYPE, "application/nostr+json"), (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], nip11(&st).to_string()).into_response();
     }

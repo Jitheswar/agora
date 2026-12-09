@@ -21,3 +21,5 @@ hex.workspace = true
 tempfile = "3"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+wat = "1"
+base64 = "0.22"

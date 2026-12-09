@@ -61,7 +61,7 @@ impl Pool {
     fn usable(&self, relays: &[String]) -> Vec<String> {
         let h = self.health.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
-        let up: Vec<String> = relays.iter().filter(|r| h.get(*r).and_then(|x| x.down_until).map_or(true, |t| t <= now)).cloned().collect();
+        let up: Vec<String> = relays.iter().filter(|r| h.get(*r).and_then(|x| x.down_until).is_none_or(|t| t <= now)).cloned().collect();
         if up.is_empty() { relays.to_vec() } else { up }
     }
     fn mark(&self, relay: &str, ok: bool) {
@@ -82,7 +82,7 @@ impl Pool {
     pub fn health_report(&self, relays: &[String]) -> Vec<(String, u32, bool, u32)> {
         let h = self.health.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
-        relays.iter().map(|r| { let x = h.get(r); (r.clone(), x.map_or(0, |x| x.fails), x.and_then(|x| x.down_until).map_or(false, |t| t > now), x.map_or(0, |x| x.misbehaved)) }).collect()
+        relays.iter().map(|r| { let x = h.get(r); (r.clone(), x.map_or(0, |x| x.fails), x.and_then(|x| x.down_until).is_some_and(|t| t > now), x.map_or(0, |x| x.misbehaved)) }).collect()
     }
 
     async fn conn(&self, relay: &str, iso: &str) -> Result<mpsc::Sender<Cmd>, String> {
@@ -158,7 +158,8 @@ impl Pool {
 async fn actor(w: ws::Ws, mut rx: mpsc::Receiver<Cmd>, max_events: usize) {
     let (mut sink, mut stream) = w.split();
     let mut pending_ok: HashMap<EventId, oneshot::Sender<(bool, String)>> = HashMap::new();
-    let mut pending_q: HashMap<String, (Vec<Event>, oneshot::Sender<Result<Vec<Event>, String>>)> = HashMap::new();
+    type Pending = (Vec<Event>, oneshot::Sender<Result<Vec<Event>, String>>);
+    let mut pending_q: HashMap<String, Pending> = HashMap::new();
     let mut n: u64 = 0;
     loop {
         tokio::select! {

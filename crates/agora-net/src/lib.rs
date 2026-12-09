@@ -3,11 +3,11 @@
 //! Everything the client sends goes through a Transport. There is deliberately
 //! NO general clearnet transport in this crate:
 //!
-//! * TorSocks   - SOCKS5 to a Tor client. Hostnames are always sent to Tor
-//!                (ATYP=DOMAIN), never resolved locally, so there are no DNS leaks.
-//!                Each isolation token becomes the SOCKS username, and Tor's
-//!                IsolateSOCKSAuth (on by default) gives each persona its own circuits.
-//! * Loopback   - development/tests only; refuses every non-loopback destination.
+//! * TorSocks - SOCKS5 to a Tor client. Hostnames are always sent to Tor
+//!   (ATYP=DOMAIN), never resolved locally, so there are no DNS leaks. Each
+//!   isolation token becomes the SOCKS username, and Tor's IsolateSOCKSAuth
+//!   (on by default) gives each persona its own circuits.
+//! * Loopback - development/tests only; refuses every non-loopback destination.
 //!
 //! A new network (e.g. Alternet, I2P, a mixnet) only has to implement Transport:
 //! the WebSocket and HTTP layers above it are transport-agnostic.
@@ -53,7 +53,7 @@ pub struct Loopback;
 
 pub fn is_loopback_host(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
-    h == "localhost" || h.parse::<std::net::IpAddr>().map_or(false, |ip| ip.is_loopback())
+    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Transport for Loopback {

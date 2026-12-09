@@ -54,9 +54,8 @@ pub fn mine(mut ev: UnsignedEvent, difficulty: u32, cancel: Option<&AtomicBool>)
                 let mut n = t;
                 let mut buf = itoa_buf();
                 loop {
-                    if n % 4096 < threads {
-                        if done.load(Ordering::Relaxed) || cancel.map_or(false, |c| c.load(Ordering::Relaxed)) { return; }
-                    }
+                    if n % 4096 < threads
+                        && (done.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed))) { return; }
                     let ns = fmt_u64(n, &mut buf);
                     let mut h = mid.clone();
                     h.update(ns);

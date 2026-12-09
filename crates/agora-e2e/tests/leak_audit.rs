@@ -37,6 +37,7 @@ async fn cli_session_only_talks_to_socks_and_never_resolves() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     run(&["init"]);
+    run(&["settings", "persona-switch-delay", "2"]);
     let relay = format!("ws://{host}");
     let media = format!("http://{host}");
     let out = run(&["community", "create", "--name", "audit", "--relay", &relay, "--media", &media]);

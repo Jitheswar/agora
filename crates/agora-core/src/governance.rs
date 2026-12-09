@@ -131,7 +131,7 @@ pub fn evaluate_appeals(appeals: &[Appeal], actions: &[ModAction], author_of: &d
         let affected = match action.target { ModTarget::Key(k) => Some(k), ModTarget::Event(e) => author_of(&e) };
         if affected != Some(ap.by) { continue; }
         let k = (ap.action, ap.by);
-        if latest.get(&k).map_or(true, |p| (p.created_at, p.id) < (ap.created_at, ap.id)) { latest.insert(k, ap); }
+        if latest.get(&k).is_none_or(|p| (p.created_at, p.id) < (ap.created_at, ap.id)) { latest.insert(k, ap); }
     }
     let mut out: Vec<AppealView> = latest.into_values().map(|ap| {
         let resp = actions.iter().filter(|a| a.appeal == Some(ap.id) && mods.contains(&a.moderator)).max_by_key(|a| (a.created_at, a.id));
@@ -166,7 +166,7 @@ mod tests {
         // a is lost (key gone); b and c replace a with d: 2-of-3 suffices.
         let good = parse_revision(&revision(c.public(), 3, g.id, 1, g.id, &ch(&[&b, &c, &d], 2)).sign(&c).unwrap()).unwrap();
         let en = parse_endorsement(&endorsement(b.public(), 4, g.id, good.id).sign(&b).unwrap()).unwrap();
-        let st = resolve_charter(g.id, a.public(), gc.clone(), &[bad.clone(), good.clone()], &[en.clone()]);
+        let st = resolve_charter(g.id, a.public(), gc.clone(), &[bad.clone(), good.clone()], std::slice::from_ref(&en));
         assert_eq!(st.rev, 1);
         assert_eq!(st.head, good.id);
         assert!(st.charter.mods.contains(&d.public()) && !st.charter.mods.contains(&evil.public()));
@@ -182,14 +182,14 @@ mod tests {
         let post = EventId([1; 32]);
         let rm = parse_mod_action(&mod_action(a.public(), 10, cid, ModActionKind::Remove, ModTarget::Event(post), "x", None).sign(&a).unwrap()).unwrap();
         let ever: HashSet<_> = [a.public(), b.public()].into();
-        let st = evaluate_moderation(cid, &[a.public(), b.public()], &ever, &[rm.clone()]);
+        let st = evaluate_moderation(cid, &[a.public(), b.public()], &ever, std::slice::from_ref(&rm));
         assert!(st.removed.contains(&post));
         let rein = parse_mod_action(&mod_action(b.public(), 11, cid, ModActionKind::Reinstate, ModTarget::Event(post), "no", None).sign(&b).unwrap()).unwrap();
         let st = evaluate_moderation(cid, &[a.public(), b.public()], &ever, &[rm.clone(), rein.clone()]);
         assert!(!st.removed.contains(&post));
         assert_eq!(st.log.iter().find(|e| e.action.id == rm.id).unwrap().status, LogStatus::Countered);
         // a removed from mod set: its action no longer counts
-        let st = evaluate_moderation(cid, &[b.public()], &ever, &[rm.clone()]);
+        let st = evaluate_moderation(cid, &[b.public()], &ever, std::slice::from_ref(&rm));
         assert!(st.removed.is_empty());
         assert_eq!(st.log[0].status, LogStatus::FormerModerator);
     }

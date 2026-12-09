@@ -46,7 +46,7 @@ impl F {
     fn num(self, i: &RuleInput) -> f64 {
         match self { F::AgeHours => i.age_hours, F::Score => i.score, F::Comments => i.comments, F::AuthorAgeDays => i.author_age_days, F::AuthorTrust => i.author_trust, F::Up => i.upvotes, F::Down => i.downvotes, _ => 0.0 }
     }
-    fn str<'a>(self, i: &'a RuleInput) -> &'a str {
+    fn str(self, i: &RuleInput) -> &str {
         match self { F::Title => &i.title, F::Body => &i.body, F::Domain => &i.domain, F::Author => &i.author, F::Community => &i.community, _ => "" }
     }
     fn boolean(self, i: &RuleInput) -> bool { match self { F::HasMedia => i.has_media, F::HasLink => i.has_link, _ => false } }

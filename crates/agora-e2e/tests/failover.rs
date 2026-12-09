@@ -24,6 +24,7 @@ fn opts() -> Options {
 fn client(dir: &std::path::Path, name: &str) -> Agora {
     let mut a = Agora::create(&dir.join(format!("{name}.agora-store")), name.as_bytes(), opts()).unwrap();
     a.store.data.settings.publish_jitter_ms = 0;
+    a.store.data.settings.persona_switch_secs = 0;
     a
 }
 
@@ -60,7 +61,7 @@ async fn failover_moderation_and_recovery() {
 
     // ---- post with an image carrying GPS/camera metadata
     let img = png_with_metadata(64, 48, 7);
-    let rep = alice.post(0, c, "Hello Agora", "first post", Some("https://example.org/a?utm_source=x&id=1"), &[img.clone()]).await.unwrap();
+    let rep = alice.post(0, c, "Hello Agora", "first post", Some("https://example.org/a?utm_source=x&id=1"), std::slice::from_ref(&img)).await.unwrap();
     assert_eq!(rep.accepted(), 3, "{:?}", rep.results);
     let post = rep.event.id;
     let p = agora_proto::model::parse_post(&rep.event).unwrap();
@@ -234,7 +235,7 @@ async fn forged_events_from_relay_are_rejected() {
     });
     let pool = Pool::new(Arc::new(agora_net::Loopback), PoolOpts::default());
     let url = format!("ws://127.0.0.1:{port}");
-    let q = pool.query(vec![Filter::new().kinds([11])], "x", &[url.clone()]).await;
+    let q = pool.query(vec![Filter::new().kinds([11])], "x", std::slice::from_ref(&url)).await;
     assert_eq!(q.events.len(), 1);
     assert_eq!(q.events[&good.id].0.content, "original");
     assert_eq!(q.misbehaving, vec![url]);

@@ -24,7 +24,7 @@ fn opts(net: Network, slow: bool) -> Options {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn socks_isolation_and_remote_dns() {
     let tmp = tempfile::tempdir().unwrap();
-    let r = RelayProc::start_public(&tmp.path().join("r"), free_port(), "http://media-a.agora-test-nonexistent");
+    let mut r = RelayProc::start_public(&tmp.path().join("r"), free_port(), "http://media-a.agora-test-nonexistent");
     let mut map = HashMap::new();
     map.insert("relay-a.agora-test-nonexistent".to_string(), r.port);
     map.insert("media-a.agora-test-nonexistent".to_string(), r.port);
@@ -34,6 +34,7 @@ async fn socks_isolation_and_remote_dns() {
 
     let mut a = Agora::create(&tmp.path().join("a.store"), b"x", opts(Network::Tor { socks }, false)).unwrap();
     a.store.data.settings.publish_jitter_ms = 0;
+    a.store.data.settings.persona_switch_secs = 0;
     let p1 = a.new_persona("second").unwrap();
     let c = a.create_community(0, Charter { name: "iso".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: vec![relay.clone()], media: vec![media.clone()] }).await.unwrap();
     let post = a.post(1, c, "from persona 1", "hello", None, &[png_with_metadata(32, 32, 1)]).await.unwrap();
@@ -48,7 +49,8 @@ async fn socks_isolation_and_remote_dns() {
     assert!(conns.iter().all(|c| c.atyp == 3), "all destinations sent as hostnames (remote DNS): {conns:?}");
     assert!(conns.iter().all(|c| c.host.ends_with(".agora-test-nonexistent")));
     let users: HashSet<&str> = conns.iter().map(|c| c.user.as_str()).collect();
-    let persona_tokens: Vec<&str> = a.store.data.personas.iter().map(|p| p.iso.as_str()).collect();
+    let persona_owned: Vec<String> = a.store.data.personas.iter().map(|p| p.iso.clone()).collect();
+    let persona_tokens: Vec<&str> = persona_owned.iter().map(|s| s.as_str()).collect();
     // persona 0 published the community, persona 1 the post (+ media upload): distinct circuits
     assert!(users.contains(persona_tokens[0]) && users.contains(persona_tokens[1]));
     assert_ne!(persona_tokens[0], persona_tokens[1]);
@@ -57,6 +59,20 @@ async fn socks_isolation_and_remote_dns() {
     assert!(others.len() >= 2, "separate read/media isolation tokens: {users:?}");
     // isolation tokens are random, not derived from keys
     for t in &persona_tokens { assert!(!a.personas().iter().any(|p| t.contains(&p.pubkey.to_hex()[..8]))); }
+
+    // The relay is seized and replaced by an empty one. Repair must re-push each
+    // persona's own events on THAT persona's circuit, never on a shared one.
+    let before = log.lock().unwrap().len();
+    r.wipe();
+    r.restart_with_url(Some(&media));
+    a.pool().disconnect_all().await;
+    a.pool().reset_health();
+    let rep = a.sync(&c).await.unwrap();
+    assert!(rep.repaired >= 2, "community + post repaired: {rep:?}");
+    let after: Vec<fake_socks::Conn> = log.lock().unwrap()[before..].to_vec();
+    let users: HashSet<&str> = after.iter().map(|c| c.user.as_str()).collect();
+    assert!(users.contains(persona_tokens[0]) && users.contains(persona_tokens[1]), "repair used each persona's own circuit: {users:?}");
+    assert!(!users.iter().any(|u| u.starts_with("x-")), "own events never go out on the shared repair circuit: {users:?}");
 }
 
 /// Real Tor: two relays published as onion services (with onion PoW defenses);
@@ -76,7 +92,9 @@ async fn real_tor_onion_services_with_failover() {
     let mut alice = Agora::create(&tmp.path().join("alice.store"), b"a", opts(net.clone(), true)).unwrap();
     let mut bob = Agora::create(&tmp.path().join("bob.store"), b"b", opts(net, true)).unwrap();
     alice.store.data.settings.publish_jitter_ms = 0;
+    alice.store.data.settings.persona_switch_secs = 0;
     bob.store.data.settings.publish_jitter_ms = 0;
+    bob.store.data.settings.persona_switch_secs = 0;
 
     // onion descriptors take a while to propagate: retry community creation
     let charter = Charter { name: "onion".into(), about: String::new(), rules: String::new(), mods: vec![], threshold: 1, relays: urls.clone(), media: media.clone() };

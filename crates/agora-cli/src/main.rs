@@ -45,7 +45,9 @@ enum Cmd {
     Feed { community: String, #[arg(long, default_value = "hot")] sort: String, #[arg(long, default_value_t = 25)] limit: usize },
     /// Show a post and its comment tree.
     Show { post: String },
+    /// Use --body - to read the body from stdin (keeps it out of shell history).
     Post { community: String, #[arg(long)] title: String, #[arg(long, default_value = "")] body: String, #[arg(long)] link: Option<String>, #[arg(long)] image: Vec<PathBuf> },
+    /// TEXT "-" reads from stdin.
     Comment { parent: String, text: String },
     Vote { target: String, #[arg(value_parser = ["up", "down", "clear"])] dir: String },
     /// Repost (same community) or crosspost (--to another community).
@@ -111,6 +113,8 @@ enum SettingsCmd {
     /// Add a key to your personal trust seeds.
     Trust { pubkey: String },
     ShowRemoved { #[arg(value_parser = ["on", "off"])] state: String },
+    /// Seconds (randomized) to wait before a different persona may publish (default 20).
+    PersonaSwitchDelay { secs: u64 },
 }
 
 fn passphrase(confirm: bool) -> Result<Vec<u8>> {
@@ -119,6 +123,14 @@ fn passphrase(confirm: bool) -> Result<Vec<u8>> {
     if confirm && rpassword::prompt_password("again: ")? != p { bail!("passphrases differ"); }
     if p.len() < 8 { bail!("use at least 8 characters"); }
     Ok(p.into_bytes())
+}
+
+/// "-" means read from stdin, keeping content out of shell history and the process list.
+fn stdin_if_dash(s: String) -> Result<String> {
+    if s != "-" { return Ok(s); }
+    let mut b = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 64 * 1024), &mut b)?;
+    Ok(b)
 }
 
 fn pk(s: &str) -> Result<PubKey> { PubKey::from_hex(s).ok_or_else(|| anyhow!("bad public key (64 lowercase hex)")) }
@@ -243,10 +255,11 @@ async fn main() -> Result<()> {
         }
         Cmd::Post { community, title, body, link, image } => {
             let c = id(&a, &community)?;
+            let body = stdin_if_dash(body)?;
             let files = image.iter().map(std::fs::read).collect::<std::io::Result<Vec<_>>>()?;
             report(&a.post(me, c, &title, &body, link.as_deref(), &files).await?);
         }
-        Cmd::Comment { parent, text } => { let p = id(&a, &parent)?; report(&a.comment(me, p, &text).await?); }
+        Cmd::Comment { parent, text } => { let p = id(&a, &parent)?; let text = stdin_if_dash(text)?; report(&a.comment(me, p, &text).await?); }
         Cmd::Vote { target, dir } => { let t = id(&a, &target)?; report(&a.vote(me, t, match dir.as_str() { "up" => 1, "down" => -1, _ => 0 }).await?); }
         Cmd::Repost { post, to } => {
             let p = id(&a, &post)?;
@@ -319,6 +332,7 @@ async fn main() -> Result<()> {
             SettingsCmd::Theme { file } => { let t = std::fs::read_to_string(file)?; Theme::parse(&t).map_err(|e| anyhow!(e))?; a.store.data.settings.theme = Some(t); a.save()?; }
             SettingsCmd::Trust { pubkey } => a.trust_key(pk(&pubkey)?)?,
             SettingsCmd::ShowRemoved { state } => { a.store.data.settings.show_removed = state == "on"; a.save()?; }
+            SettingsCmd::PersonaSwitchDelay { secs } => { a.store.data.settings.persona_switch_secs = secs; a.save()?; }
         },
     }
     a.save()?;

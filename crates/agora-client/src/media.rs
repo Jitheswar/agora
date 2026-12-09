@@ -65,7 +65,7 @@ pub async fn upload(t: &dyn Transport, servers: &[String], iso: &str, keys: &Key
 /// True if url is hosted on one of the allowed media servers.
 pub fn allowed(url: &str, servers: &[String]) -> bool {
     let Ok(u) = url::Url::parse(url) else { return false };
-    servers.iter().any(|s| url::Url::parse(s).map_or(false, |su| su.scheme() == u.scheme() && su.host_str() == u.host_str() && su.port_or_known_default() == u.port_or_known_default()))
+    servers.iter().any(|s| url::Url::parse(s).is_ok_and(|su| su.scheme() == u.scheme() && su.host_str() == u.host_str() && su.port_or_known_default() == u.port_or_known_default()))
 }
 
 pub async fn fetch(t: &dyn Transport, m: &MediaRef, servers: &[String], iso: &str, max_bytes: usize) -> Result<Vec<u8>, MediaClientError> {
@@ -74,7 +74,7 @@ pub async fn fetch(t: &dyn Transport, m: &MediaRef, servers: &[String], iso: &st
         match http::request(t, "GET", u, iso, &[], vec![], max_bytes).await {
             Ok(r) if r.status == 200 => {
                 if hex::encode(Sha256::digest(&r.body)) != m.sha256 { errs.push(format!("{u}: hash mismatch")); continue; }
-                let kind_ok = agora_media::sniff(&r.body).map_or(false, |k: MediaKind| k.mime() == m.mime);
+                let kind_ok = agora_media::sniff(&r.body).is_some_and(|k: MediaKind| k.mime() == m.mime);
                 if !kind_ok { errs.push(format!("{u}: type mismatch")); continue; }
                 return Ok(r.body);
             }
