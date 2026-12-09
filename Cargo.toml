@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/agora-desktop"]
 members = [
   "crates/agora-proto",
   "crates/agora-core",
@@ -7,6 +8,7 @@ members = [
   "crates/agora-relay",
   "crates/agora-net",
   "crates/agora-client",
+  "crates/agora-ffi",
   "crates/agora-e2e",
   "crates/agora-sim",
   "crates/agora-cli",

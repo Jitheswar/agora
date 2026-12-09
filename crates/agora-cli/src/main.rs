@@ -71,11 +71,79 @@ enum Cmd {
     #[command(subcommand)]
     Settings(SettingsCmd),
     /// Open the app in your browser: a local, private web interface (loopback only, no JavaScript).
-    Ui { #[arg(long, default_value_t = 0)] port: u16 },
+    /// Browser interface. Works before 'init': first-time setup and unlocking happen in the browser.
+    Ui {
+        #[arg(long, default_value_t = 0)] port: u16,
+        /// Start a private Tor for Agora (needs the 'tor' program) instead of using one at --tor.
+        #[arg(long)] managed_tor: bool,
+        #[arg(long, default_value = "tor")] tor_bin: String,
+    },
+    /// Make an invite for a community: prints a link; --file also writes an invite file with recent posts.
+    Invite { community: String, #[arg(long)] file: Option<PathBuf>, #[arg(long, default_value = "")] title: String, /** Filter lists to recommend, as AUTHOR:NAME */ #[arg(long)] list: Vec<String>, /** Directories to recommend, as AUTHOR:NAME */ #[arg(long)] directory: Vec<String> },
+    /// Open an agora:// link (invite or community), or an invite file with --file.
+    Open { link: Option<String>, #[arg(long)] file: Option<PathBuf> },
+    /// Search this device; --remote also asks servers over a fresh Tor circuit (needs 'settings remote-search on').
+    Search { query: String, #[arg(long)] remote: bool },
+    /// Directory entries and on-device recommendations.
+    Discover,
+    #[command(subcommand)]
+    List(ListCmd),
+    #[command(subcommand)]
+    Directory(DirCmd),
+    /// Private, local mute (never published). --undo to unmute.
+    Mute { pubkey: String, #[arg(long)] undo: bool },
+    /// Add a discovery server (used for directories, lists and opt-in search).
+    DiscoveryRelay { url: String },
+    #[command(subcommand)]
+    Recovery(RecoveryCmd),
+    #[command(subcommand)]
+    Nostr(NostrCmd),
 }
 
 #[derive(Subcommand)]
-enum PersonaCmd { New { label: String }, List }
+enum PersonaCmd {
+    /// --burner: a random key that is never in recovery kits or shards.
+    New { label: String, #[arg(long)] burner: bool },
+    List,
+    /// Use a separate persona in one community (--clear to use the --persona one again).
+    Bind { community: String, #[arg(long)] index: Option<u32>, #[arg(long)] clear: bool },
+}
+#[derive(Subcommand)]
+enum ListCmd {
+    /// Follow a signed label list. --hide hides matches (default: warn).
+    Follow { author: String, name: String, #[arg(long)] hide: bool, #[arg(long)] community: Option<String> },
+    Unfollow { author: String, name: String, #[arg(long)] community: Option<String> },
+    /// Publish your list. Entries file: "key|post|media <id> <label> [reason]" per line ("-" = stdin).
+    Publish { name: String, #[arg(long, default_value = "")] title: String, entries: String, #[arg(long)] relay: Vec<String> },
+    Show,
+    Sync,
+}
+#[derive(Subcommand)]
+enum DirCmd {
+    Follow { author: String, name: String },
+    Unfollow { author: String, name: String },
+    Publish { name: String, #[arg(long, default_value = "")] title: String, #[arg(required = true)] communities: Vec<String>, #[arg(long)] relay: Vec<String> },
+    Sync,
+}
+#[derive(Subcommand)]
+enum RecoveryCmd {
+    /// Write an encrypted recovery kit to FILE and print its recovery code.
+    Kit { file: PathBuf },
+    /// Split the identity into N pieces, any K of which restore it.
+    Shards { #[arg(short)] k: u8, #[arg(short)] n: u8 },
+    /// Create a new store from a kit (code from AGORA_RECOVERY_CODE or prompted).
+    RestoreKit { file: PathBuf },
+    /// Create a new store from K shard files (or lines of one file).
+    RestoreShards { #[arg(required = true)] files: Vec<PathBuf> },
+}
+#[derive(Subcommand)]
+enum NostrCmd {
+    /// Follow hashtags on public Nostr relays (read-only, over Tor).
+    Add { #[arg(long, default_value = "")] name: String, #[arg(long, required = true)] relay: Vec<String>, #[arg(required = true)] tags: Vec<String> },
+    Sync,
+    /// Show notes of feed I.
+    Show { i: usize, #[arg(long, default_value_t = 30)] limit: usize },
+}
 #[derive(Subcommand)]
 enum CommunityCmd {
     Create { #[arg(long)] name: String, #[arg(long, default_value = "")] about: String, #[arg(long, default_value = "")] rules: String, #[arg(long, required = true)] relay: Vec<String>, #[arg(long)] media: Vec<String>, #[arg(long = "mod")] mods: Vec<String>, #[arg(long, default_value_t = 1)] threshold: u32 },
@@ -103,7 +171,7 @@ enum ModCmd {
 #[derive(Subcommand)]
 enum CharterCmd {
     Show { community: String },
-    Propose { community: String, #[arg(long = "mod")] mods: Vec<String>, #[arg(long)] threshold: Option<u32>, #[arg(long)] relay: Vec<String>, #[arg(long)] media: Vec<String> },
+    Propose { community: String, #[arg(long = "mod")] mods: Vec<String>, #[arg(long)] threshold: Option<u32>, #[arg(long)] relay: Vec<String>, #[arg(long)] media: Vec<String>, /** Adopt filter lists for the community, as AUTHOR:NAME ("none" clears) */ #[arg(long)] list: Vec<String> },
     Endorse { community: String, revision: String },
 }
 #[derive(Subcommand)]
@@ -123,6 +191,10 @@ enum SettingsCmd {
     SendDelay { secs: u64 },
     /// Remove audio tracks from uploaded videos by default.
     StripAudio { #[arg(value_parser = ["on", "off"])] state: String },
+    /// Never load or attach images/video.
+    TextOnly { #[arg(value_parser = ["on", "off"])] state: String },
+    /// Allow searching servers (NIP-50) over a fresh Tor circuit.
+    RemoteSearch { #[arg(value_parser = ["on", "off"])] state: String },
 }
 
 fn passphrase(confirm: bool) -> Result<Vec<u8>> {
@@ -139,6 +211,13 @@ fn stdin_if_dash(s: String) -> Result<String> {
     let mut b = String::new();
     std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 64 * 1024), &mut b)?;
     Ok(b)
+}
+
+/// "AUTHOR_HEX:NAME" -> a signed-object reference.
+fn objref_arg(s: &str) -> Result<agora_proto::social::ObjRef> {
+    let (a, d) = s.split_once(':').ok_or_else(|| anyhow!("use AUTHOR:NAME"))?;
+    if !agora_proto::social::valid_d(d) { bail!("bad name {d}"); }
+    Ok(agora_proto::social::ObjRef { author: pk(a)?, d: d.to_string() })
 }
 
 fn pk(s: &str) -> Result<PubKey> { PubKey::from_hex(s).ok_or_else(|| anyhow!("bad public key (64 lowercase hex)")) }
@@ -188,7 +267,41 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::PanicWipe = cli.cmd { Store::wipe(&cli.store)?; println!("wiped"); return Ok(()); }
     let net = if cli.dev_loopback { eprintln!("WARNING: --dev-loopback: NOT anonymous, loopback hosts only"); Network::LoopbackDev } else { Network::Tor { socks: cli.tor } };
+    if let Cmd::Ui { port, managed_tor, ref tor_bin } = cli.cmd {
+        let mut net = net;
+        let mut tor = None;
+        if managed_tor && !cli.dev_loopback {
+            let dir = cli.store.with_extension("tor");
+            let t = agora_net::tor::ManagedTor::start(&dir, tor_bin).await.with_context(|| format!("starting {tor_bin}"))?;
+            net = Network::Tor { socks: t.socks };
+            tor = Some(t);
+        }
+        let opts = Options::new(net);
+        // Unlock here only non-interactively; otherwise the browser asks.
+        let a = match (cli.store.exists(), std::env::var("AGORA_PASSPHRASE")) {
+            (true, Ok(p)) => Some(Agora::open(&cli.store, p.as_bytes(), opts.clone()).context("opening store")?),
+            _ => None,
+        };
+        return web::serve(web::Boot { store: cli.store.clone(), opts }, a, port, cli.persona, tor).await;
+    }
     let opts = Options::new(net);
+    if let Cmd::Recovery(RecoveryCmd::RestoreKit { file }) = &cli.cmd {
+        if cli.store.exists() { bail!("{} already exists; move it away first", cli.store.display()); }
+        let kit = std::fs::read_to_string(file)?;
+        let code = match std::env::var("AGORA_RECOVERY_CODE") { Ok(c) => c, Err(_) => rpassword::prompt_password("recovery code: ")? };
+        let a = Agora::restore_from_kit(&cli.store, &passphrase(true)?, opts, kit.trim(), &code)?;
+        println!("restored {} identit(ies) into {}", a.personas().len(), cli.store.display());
+        return Ok(());
+    }
+    if let Cmd::Recovery(RecoveryCmd::RestoreShards { files }) = &cli.cmd {
+        if cli.store.exists() { bail!("{} already exists; move it away first", cli.store.display()); }
+        let mut lines = Vec::new();
+        for f in files { lines.extend(std::fs::read_to_string(f)?.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with("AGORA-SHARD1."))); }
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let a = Agora::restore_from_shards(&cli.store, &passphrase(true)?, opts, &refs)?;
+        println!("restored {} identit(ies) into {}; rejoin your communities with invites", a.personas().len(), cli.store.display());
+        return Ok(());
+    }
     if let Cmd::Init = cli.cmd {
         let a = Agora::create(&cli.store, &passphrase(true)?, opts)?;
         println!("created {} with persona 0: {}", cli.store.display(), a.personas()[0].pubkey);
@@ -198,16 +311,85 @@ async fn main() -> Result<()> {
     let theme = a.store.data.settings.theme.as_deref().and_then(|t| Theme::parse(t).ok()).unwrap_or_default();
     let o = Out { color: std::io::stdout().is_terminal(), theme };
     let me = cli.persona;
-    if let Cmd::Ui { port } = cli.cmd { return web::serve(a, port, me).await; }
     match cli.cmd {
         Cmd::Ui { .. } => unreachable!(),
         Cmd::Init | Cmd::PanicWipe => unreachable!(),
-        Cmd::Persona(PersonaCmd::New { label }) => { let p = a.new_persona(&label)?; println!("persona {} {}", p.index, p.pubkey); }
-        Cmd::Persona(PersonaCmd::List) => for p in a.personas() { println!("{:>3}  {}  {}", p.index, p.pubkey, strip_controls(&p.label)); },
+        Cmd::Persona(PersonaCmd::New { label, burner }) => { let p = if burner { a.new_burner_persona(&label)? } else { a.new_persona(&label)? }; println!("persona {} {}{}", p.index, p.pubkey, if burner { " (burner: not in recovery kits)" } else { "" }); }
+        Cmd::Persona(PersonaCmd::List) => for p in a.personas() { println!("{:>3}  {}  {}{}", p.index, p.pubkey, strip_controls(&p.label), if p.burner { "  [burner]" } else { "" }); },
+        Cmd::Persona(PersonaCmd::Bind { community, index, clear }) => { let c = id(&a, &community)?; a.set_community_persona(&c, if clear { None } else { Some(index.unwrap_or(me)) })?; }
+        Cmd::Invite { community, file, title, list, directory } => {
+            let c = id(&a, &community)?;
+            let me = a.persona_for(&c, me);
+            let is_mod = a.community_state(&c)?.charter.mods.contains(&a.keys(me)?.public());
+            let lists = list.iter().map(|s| objref_arg(s)).collect::<Result<Vec<_>>>()?;
+            let directories = directory.iter().map(|s| objref_arg(s)).collect::<Result<Vec<_>>>()?;
+            let ev = a.make_invite(me, &c, &agora_client::app::InviteOpts { include_mods: is_mod, title, lists, directories, ..Default::default() })?;
+            println!("{}", Agora::invite_uri(&ev));
+            if let Some(f) = file { std::fs::write(&f, a.invite_file(&ev, true))?; eprintln!("wrote {}", f.display()); }
+            if !is_mod { eprintln!("note: you are not a moderator, so the invite carries no trust anchors"); }
+        }
+        Cmd::Open { link, file } => {
+            let r = match (link, file) {
+                (_, Some(f)) => a.accept_invite_file(&std::fs::read_to_string(f)?).await?,
+                (Some(l), None) => a.accept_link(&l).await?,
+                _ => bail!("give a link or --file"),
+            };
+            for c in &r.joined { println!("joined {c}"); }
+            println!("verified by a moderator: {}  anchors: {}  lists: {}  directories: {}  imported: {}{}", r.verified, r.anchors, r.lists, r.directories, r.imported, if r.pending { "  (pending network)" } else { "" });
+        }
+        Cmd::Search { query, remote } => {
+            for h in a.search_local(&query, 30) { println!("{}  {:?}  {}  {}", short(&h.id.to_hex()), h.kind, strip_controls(if h.title.is_empty() { &h.snippet } else { &h.title }), strip_controls(&h.community_name)); }
+            if remote { for h in a.search_remote(&query, &[]).await? { println!("remote {}  kind {}  via {}", h.event.id, h.event.kind, h.relays.join(",")); } }
+        }
+        Cmd::Discover => {
+            for d in a.directory() { println!("{}  {}  [{}]{}  relays: {}", d.entry.community, strip_controls(&d.entry.name), strip_controls(&d.sources.join(", ")), if d.joined { " joined" } else { "" }, d.entry.relays.join(" ")); }
+            for r in a.recommendations(10) { println!("suggested {}  {}  ({})", r.id, strip_controls(&r.name), r.reasons.join("; ")); }
+        }
+        Cmd::List(l) => match l {
+            ListCmd::Follow { author, name, hide, community } => {
+                let scope = community.map(|c| id(&a, &c)).transpose()?;
+                a.subscribe_list(agora_core::labels::Subscription { list: agora_proto::social::ObjRef { author: pk(&author)?, d: name }, action: if hide { agora_core::labels::ListAction::Hide } else { agora_core::labels::ListAction::Warn }, labels: None, scope })?;
+                println!("fetched {} list versions", a.sync_lists().await?);
+            }
+            ListCmd::Unfollow { author, name, community } => { let scope = community.map(|c| id(&a, &c)).transpose()?; a.unsubscribe_list(&agora_proto::social::ObjRef { author: pk(&author)?, d: name }, scope)?; }
+            ListCmd::Publish { name, title, entries, relay } => {
+                let body = if entries == "-" { stdin_if_dash(entries)? } else { std::fs::read_to_string(&entries)? };
+                let es = agora_client::app::parse_label_lines(&body).map_err(|e| anyhow!(e))?;
+                report(&a.publish_label_list(me, &name, &title, "", &es, relay).await?);
+            }
+            ListCmd::Show => for (s, l) in a.label_lists() { println!("{}/{}  {:?}  scope {:?}  {} entries", s.list.author, s.list.d, s.action, s.scope.map(|c| c.to_hex()), l.map(|l| l.entries.len()).unwrap_or(0)); },
+            ListCmd::Sync => println!("fetched {}", a.sync_lists().await?),
+        },
+        Cmd::Directory(d) => match d {
+            DirCmd::Follow { author, name } => { a.subscribe_directory(agora_proto::social::ObjRef { author: pk(&author)?, d: name })?; println!("fetched {}", a.sync_directories().await?); }
+            DirCmd::Unfollow { author, name } => a.unsubscribe_directory(&agora_proto::social::ObjRef { author: pk(&author)?, d: name })?,
+            DirCmd::Publish { name, title, communities, relay } => {
+                let mut es = Vec::new();
+                for c in communities { let c = id(&a, &c)?; es.push(a.dir_entry(&c)?); }
+                report(&a.publish_directory(me, &name, &title, "", &es, relay).await?);
+            }
+            DirCmd::Sync => println!("fetched {}", a.sync_directories().await?),
+        },
+        Cmd::Mute { pubkey, undo } => { let k = pk(&pubkey)?; if undo { a.unmute(&k)? } else { a.mute(k)? } }
+        Cmd::DiscoveryRelay { url } => a.add_discovery_relay(&url)?,
+        Cmd::Recovery(r) => match r {
+            RecoveryCmd::Kit { file } => {
+                let (kit, code) = a.recovery_kit();
+                std::fs::write(&file, kit)?;
+                println!("kit written to {}\nrecovery code (write it on paper, keep it apart from the kit):\n  {}", file.display(), *code);
+            }
+            RecoveryCmd::Shards { k, n } => for s in a.recovery_shards(k, n)? { println!("{}", *s); },
+            RecoveryCmd::RestoreKit { .. } | RecoveryCmd::RestoreShards { .. } => unreachable!(),
+        },
+        Cmd::Nostr(n) => match n {
+            NostrCmd::Add { name, relay, tags } => a.add_nostr_feed(&name, &relay, &tags)?,
+            NostrCmd::Sync => println!("fetched {}", a.sync_nostr_feeds().await?),
+            NostrCmd::Show { i, limit } => for n in a.nostr_notes(i, limit) { println!("{}  {}\n{}\n", short(&n.author.to_hex()), n.created_at, strip_controls(&n.content)); },
+        },
         Cmd::Community(c) => match c {
             CommunityCmd::Create { name, about, rules, relay, media, mods, threshold } => {
                 let mods = mods.iter().map(|m| pk(m)).collect::<Result<Vec<_>>>()?;
-                let id = a.create_community(me, Charter { name, about, rules, mods, threshold, relays: relay, media }).await?;
+                let id = a.create_community(me, Charter { name, about, rules, mods, threshold, relays: relay, media, lists: vec![] }).await?;
                 println!("community {id}");
             }
             CommunityCmd::Join { id: i, relay } => { let c = id(&a, &i)?; let r = a.join(c, relay).await?; println!("joined: {} new events from {} relays", r.new_events, r.answered.len()); }
@@ -315,13 +497,14 @@ async fn main() -> Result<()> {
                 println!("rev {} head {}", st.rev, st.head);
                 for h in st.history { println!("  rev {} {} proposed by {} endorsed by {}", h.rev, short(&h.id.to_hex()), short(&h.proposer.to_hex()), h.endorsers.len()); }
             }
-            CharterCmd::Propose { community, mods, threshold, relay, media } => {
+            CharterCmd::Propose { community, mods, threshold, relay, media, list } => {
                 let c = id(&a, &community)?;
                 let mut ch = a.community_state(&c)?.charter;
                 if !mods.is_empty() { ch.mods = mods.iter().map(|m| pk(m)).collect::<Result<_>>()?; }
                 if let Some(t) = threshold { ch.threshold = t; }
                 if !relay.is_empty() { ch.relays = relay; }
                 if !media.is_empty() { ch.media = media; }
+                if list.iter().any(|l| l == "none") { ch.lists.clear(); } else if !list.is_empty() { ch.lists = list.iter().map(|s| objref_arg(s)).collect::<Result<_>>()?; }
                 report(&a.propose_charter(me, c, ch).await?);
             }
             CharterCmd::Endorse { community, revision } => { let c = id(&a, &community)?; let r = id(&a, &revision)?; report(&a.endorse_charter(me, c, r).await?); }
@@ -350,6 +533,8 @@ async fn main() -> Result<()> {
             SettingsCmd::PersonaSwitchDelay { secs } => { a.store.data.settings.persona_switch_secs = secs; a.save()?; }
             SettingsCmd::SendDelay { secs } => { a.store.data.settings.send_delay_mean_secs = secs.min(agora_client::app::MAX_SEND_DELAY_SECS); a.save()?; }
             SettingsCmd::StripAudio { state } => { a.store.data.settings.strip_audio = state == "on"; a.save()?; }
+            SettingsCmd::TextOnly { state } => { a.store.data.settings.text_only = state == "on"; a.save()?; }
+            SettingsCmd::RemoteSearch { state } => { a.store.data.settings.remote_search = state == "on"; a.save()?; }
         },
     }
     a.save()?;

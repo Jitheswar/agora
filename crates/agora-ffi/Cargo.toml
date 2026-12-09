@@ -1,0 +1,16 @@
+[package]
+name = "agora-ffi"
+description = "C ABI for embedding the Agora client (Android/iOS/other languages): JSON in, JSON out."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+agora-client = { path = "../agora-client" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

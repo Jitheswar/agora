@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod discovery;
+pub use discovery::*;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -69,6 +72,14 @@ pub struct Agora {
     plugins: Vec<Plugin>,
     /// Per-community trust model cache: (validity key, built at, model).
     tm_cache: std::sync::Mutex<HashMap<EventId, TrustCacheEntry>>,
+    /// False while the network (Tor) is not ready: actions queue locally, reads use the cache.
+    online: bool,
+    /// Label-list evaluation cache: (validity key, state).
+    label_cache: std::sync::Mutex<Option<(u64, Arc<agora_core::labels::LabelState>)>>,
+    /// Local full-text index cache: (store version, index).
+    search_cache: std::sync::Mutex<Option<(u64, Arc<agora_core::search::Index>)>>,
+    /// Isolation token for read-only public Nostr feeds (never shared with Agora reads).
+    nostr_iso: String,
 }
 
 /// Trust model, deduplicated votes and moderation state of one community.
@@ -79,13 +90,15 @@ type TrustCacheEntry = (u64, u64, Arc<TrustBundle>);
 const TRUST_CACHE_SECS: u64 = 300;
 
 #[derive(Clone, Debug)]
-pub struct PersonaInfo { pub index: u32, pub label: String, pub pubkey: PubKey }
+pub struct PersonaInfo { pub index: u32, pub label: String, pub pubkey: PubKey, pub burner: bool }
 
 #[derive(Clone, Debug)]
 pub struct PublishReport {
     pub event: Event, pub results: Vec<(String, RelayResult)>,
     /// Delayed-send mode: the unix time the event will be sent (results is empty).
     pub scheduled_at: Option<u64>,
+    /// Offline: signed and queued; it goes out when the network is ready.
+    pub queued: bool,
 }
 impl PublishReport {
     pub fn accepted(&self) -> usize { self.results.iter().filter(|r| matches!(r.1, RelayResult::Accepted(_))).count() }
@@ -110,10 +123,12 @@ pub struct FeedItem {
     pub saved: bool,
     pub link: Option<SafeLink>,
     pub multiplier: f64,
+    /// Warning from a label list the user subscribes to (content is shown, flagged).
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-pub struct ThreadNode { pub id: EventId, pub author: PubKey, pub parent: EventId, pub body: String, pub depth: usize, pub score: f64, pub removed: bool, pub created_at: u64 }
+pub struct ThreadNode { pub id: EventId, pub author: PubKey, pub parent: EventId, pub body: String, pub depth: usize, pub score: f64, pub removed: bool, pub created_at: u64, pub label: Option<String> }
 
 fn now() -> u64 { model::unix_now() }
 
@@ -130,6 +145,14 @@ pub fn send_delay(mean: u64, u: f64) -> u64 {
     (d.round() as u64).min(MAX_SEND_DELAY_SECS)
 }
 
+/// One-line, human-readable reason for a label-list verdict.
+pub fn label_text(v: &agora_core::labels::Verdict) -> String {
+    let mut parts: Vec<String> = v.marks.iter().map(|m| format!("{} ({})", m.label.as_str(), if m.list_title.is_empty() { m.list.d.as_str() } else { m.list_title.as_str() })).collect();
+    parts.sort();
+    parts.dedup();
+    format!("labelled {}", parts.join(", "))
+}
+
 fn rand_below(n: u64) -> u64 { if n == 0 { 0 } else { rand::Rng::gen_range(&mut rand::rngs::OsRng, 0..=n) } }
 
 impl Agora {
@@ -140,7 +163,7 @@ impl Agora {
     pub fn create(path: &Path, pass: &[u8], opts: Options) -> Result<Self> {
         let seed = keystore::new_seed();
         let mut data = Data { version: 1, seed: crate::store::Secret(hex::encode(seed.as_ref())), ..Default::default() };
-        data.personas.push(PersonaRec { index: 0, label: "default".into(), iso: keystore::isolation_token("p"), created: now() });
+        data.personas.push(PersonaRec { index: 0, label: "default".into(), iso: keystore::isolation_token("p"), created: now(), burner: None });
         let store = Store::create(path, pass, opts.kdf, data)?;
         Self::from_store(store, opts)
     }
@@ -160,7 +183,8 @@ impl Agora {
         for (_, hx) in &store.data.settings.plugin_blobs {
             if let Ok(b) = hex::decode(hx) { if let Ok(pl) = Plugin::load(&b) { plugins.push(pl); } }
         }
-        Ok(Self { store, pool, opts, read_iso: keystore::isolation_token("r"), media_iso: keystore::isolation_token("m"), repair_iso: keystore::isolation_token("x"), pow_cache: HashMap::new(), rules, plugins, tm_cache: Default::default() })
+        Ok(Self { store, pool, opts, read_iso: keystore::isolation_token("r"), media_iso: keystore::isolation_token("m"), repair_iso: keystore::isolation_token("x"), pow_cache: HashMap::new(), rules, plugins, tm_cache: Default::default(),
+            online: true, label_cache: Default::default(), search_cache: Default::default(), nostr_iso: keystore::isolation_token("n") })
     }
 
     pub fn save(&self) -> Result<()> { Ok(self.store.save()?) }
@@ -175,20 +199,28 @@ impl Agora {
         s
     }
     pub fn keys(&self, persona: u32) -> Result<Keys> {
-        if !self.store.data.personas.iter().any(|p| p.index == persona) { return msg(format!("no persona {persona}")); }
+        let p = self.persona(persona)?;
+        if let Some(b) = &p.burner {
+            let mut s = zeroize::Zeroizing::new([0u8; 32]);
+            hex::decode_to_slice(&b.0, s.as_mut()).map_err(|_| Error::Msg("corrupt burner key".into()))?;
+            return Keys::from_secret_bytes(&s).ok_or_else(|| Error::Msg("corrupt burner key".into()));
+        }
         Ok(keystore::persona_keys(&self.seed(), persona))
     }
     fn persona(&self, persona: u32) -> Result<&PersonaRec> { self.store.data.personas.iter().find(|p| p.index == persona).ok_or_else(|| Error::Msg(format!("no persona {persona}"))) }
 
     pub fn new_persona(&mut self, label: &str) -> Result<PersonaInfo> {
         let index = self.store.data.personas.iter().map(|p| p.index + 1).max().unwrap_or(0);
-        self.store.data.personas.push(PersonaRec { index, label: label.chars().take(64).collect(), iso: keystore::isolation_token("p"), created: now() });
+        self.store.data.personas.push(PersonaRec { index, label: label.chars().take(64).collect(), iso: keystore::isolation_token("p"), created: now(), burner: None });
         self.save()?;
-        Ok(PersonaInfo { index, label: label.into(), pubkey: self.keys(index)?.public() })
+        Ok(PersonaInfo { index, label: label.into(), pubkey: self.keys(index)?.public(), burner: false })
     }
     pub fn personas(&self) -> Vec<PersonaInfo> {
         let seed = self.seed();
-        self.store.data.personas.iter().map(|p| PersonaInfo { index: p.index, label: p.label.clone(), pubkey: keystore::persona_keys(&seed, p.index).public() }).collect()
+        self.store.data.personas.iter().filter_map(|p| {
+            let pubkey = if p.burner.is_some() { self.keys(p.index).ok()?.public() } else { keystore::persona_keys(&seed, p.index).public() };
+            Some(PersonaInfo { index: p.index, label: p.label.clone(), pubkey, burner: p.burner.is_some() })
+        }).collect()
     }
     fn my_pubkeys(&self) -> Vec<PubKey> { self.personas().into_iter().map(|p| p.pubkey).collect() }
 
@@ -196,6 +228,9 @@ impl Agora {
 
     async fn pow_policy(&mut self, relay: &str) -> PowPolicy {
         if let Some(p) = self.pow_cache.get(relay) { return *p; }
+        // Offline: never block on the network; assume the defaults (a relay that wants
+        // more work rejects with "pow:", and the event is re-mined on the next attempt).
+        if !self.online { return PowPolicy::default(); }
         let http = relay.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
         let mut pol = PowPolicy::default();
         let hdrs = [("Accept", "application/nostr+json".to_string())];
@@ -243,7 +278,8 @@ impl Agora {
         self.store.insert(ev.clone(), None, now(), true);
         self.store.data.outbox.push(OutboxItem { event: ev.clone(), pending: relays, iso: p.iso.clone(), attempts: 0, not_before: if delay > 0 { ev.created_at } else { 0 } });
         self.save()?;
-        if delay > 0 { return Ok(PublishReport { scheduled_at: Some(ev.created_at), event: ev, results: vec![] }); }
+        if delay > 0 { return Ok(PublishReport { scheduled_at: Some(ev.created_at), event: ev, results: vec![], queued: false }); }
+        if !self.online { return Ok(PublishReport { event: ev, results: vec![], scheduled_at: None, queued: true }); }
         // Timing correlation: if a DIFFERENT persona published recently, wait a
         // randomized gap so a relay can't link personas by back-to-back activity.
         let gap = self.store.data.settings.persona_switch_secs;
@@ -258,7 +294,7 @@ impl Agora {
         if jitter > 0 { tokio::time::sleep(Duration::from_millis(jitter)).await; }
         let results = self.flush_one(ev.id).await;
         self.save()?;
-        Ok(PublishReport { event: ev, results, scheduled_at: None })
+        Ok(PublishReport { event: ev, results, scheduled_at: None, queued: false })
     }
 
     async fn flush_one(&mut self, id: EventId) -> Vec<(String, RelayResult)> {
@@ -313,7 +349,7 @@ impl Agora {
         let relays = charter.relays.clone();
         let rep = self.publish(persona, u, relays.clone()).await?;
         if rep.accepted() == 0 { return msg(format!("no relay accepted the community: {:?}", rep.results)); }
-        self.store.data.communities.insert(rep.event.id, Joined { relays, media: charter.media.clone(), last_sync: 0, mod_override: None });
+        self.store.data.communities.insert(rep.event.id, Joined { relays, media: charter.media.clone(), ..Default::default() });
         self.save()?;
         Ok(rep.event.id)
     }
@@ -329,7 +365,20 @@ impl Agora {
 
     /// Pull new events from every relay, verify, store; then push events that a
     /// relay is missing back to it (repair after outage/seizure/wipe).
+    fn follow_charter(&mut self, c: &EventId) {
+        if let Ok(st) = self.community_state(c) {
+            if let Some(j) = self.store.data.communities.get_mut(c) {
+                for r in st.charter.relays { if !j.relays.contains(&r) { j.relays.push(r); } }
+                for m in st.charter.media { if !j.media.contains(&m) { j.media.push(m); } }
+            }
+        }
+    }
+
     pub async fn sync(&mut self, c: &EventId) -> Result<SyncReport> {
+        self.joined(c)?;
+        // Follow charter relay/media changes already known locally first, so a newly
+        // added relay (e.g. a freshly deployed node) is queried and repaired in this sync.
+        self.follow_charter(c);
         let j = self.joined(c)?.clone();
         let since = j.last_sync.saturating_sub(2 * 3600);
         let limit = if self.store.data.settings.data_saver { 500 } else { 2000 };
@@ -356,11 +405,7 @@ impl Agora {
             until = Some(oldest.saturating_sub(1));
         }
         // Follow charter relay/media changes (communities can migrate away from blocked relays).
-        if let Ok(st) = self.community_state(c) {
-            let j = self.store.data.communities.get_mut(c).expect("joined");
-            for r in st.charter.relays { if !j.relays.contains(&r) { j.relays.push(r); } }
-            for m in st.charter.media { if !j.media.contains(&m) { j.media.push(m); } }
-        }
+        self.follow_charter(c);
         // Repair: re-publish (signed, so anyone may) whatever an answering relay did
         // not return for the synced window. Based on what each relay returned NOW,
         // not on what it once acknowledged: a seized-and-wiped relay looks healthy.
@@ -453,7 +498,8 @@ impl Agora {
     pub fn trust_model(&self, c: &EventId) -> Result<Arc<TrustBundle>> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.store.version, &self.store.data.trusted, self.store.data.personas.len(), self.store.data.communities.get(c).map(|j| &j.mod_override), self.store.data.settings.show_removed).hash(&mut h);
+        (self.store.version, &self.store.data.trusted, self.store.data.personas.len(), self.store.data.communities.get(c).map(|j| (&j.mod_override, &j.anchors, j.ignore_charter_lists)), self.store.data.settings.show_removed, &self.store.data.muted).hash(&mut h);
+        serde_json::to_string(&self.store.data.list_subs).unwrap_or_default().hash(&mut h);
         let key = h.finish();
         let t = now();
         if let Some((k, built, m)) = self.tm_cache.lock().unwrap_or_else(|e| e.into_inner()).get(c) {
@@ -468,8 +514,13 @@ impl Agora {
         let (st, ms) = self.moderation(c)?;
         let votes: Vec<_> = self.events_of_kind(c, VOTE).filter_map(|e| model::parse_vote(e).ok().map(|v| (v, self.effective_ts(e)))).collect();
         let votes = trust::latest_votes(votes);
-        let votes: Vec<_> = votes.into_iter().filter(|v| !ms.banned.contains(&v.voter)).collect();
+        // Votes from keys the viewer muted or hides through a subscribed list don't
+        // count in the viewer's own ranking (on-device only; nobody else is affected).
+        let labels = self.label_state();
+        let mine = self.my_pubkeys();
+        let votes: Vec<_> = votes.into_iter().filter(|v| !ms.banned.contains(&v.voter) && (mine.contains(&v.voter) || !(self.store.data.muted.contains(&v.voter) || labels.key_hidden(Some(c), &v.voter)))).collect();
         let mut seeds = st.charter.mods.clone();
+        if let Ok(j) = self.joined(c) { seeds.extend(j.anchors.iter().copied()); }
         seeds.extend(self.my_pubkeys());
         seeds.extend(self.store.data.trusted.iter().copied());
         let quorum = self.joined(c).map(|j| j.relays.len().clamp(1, 2)).unwrap_or(1);
@@ -510,9 +561,18 @@ impl Agora {
                 }
             }
         }
+        let labels = self.label_state();
+        let mine = self.my_pubkeys();
+        let muted: HashSet<PubKey> = self.store.data.muted.iter().copied().collect();
+        let verdict = |id: &EventId, p: &Post| -> Option<agora_core::labels::Verdict> {
+            if mine.contains(&p.author) { return None; }
+            let blobs: Vec<&str> = p.media.iter().map(|m| m.sha256.as_str()).collect();
+            labels.verdict(Some(c), id, &p.author, &blobs).or_else(|| labels.verdict(Some(c), &p.id, &p.author, &blobs))
+        };
         let items: Vec<ItemMeta> = posts.iter().filter(|(id, (p, via, _))| {
             let actor = via.map_or(p.author, |v| v.1);
-            show_removed || !(ms.is_hidden(id, &actor) || ms.is_hidden(&p.id, &p.author) || deleted.contains(id) || deleted.contains(&p.id))
+            let listed = !mine.contains(&actor) && (muted.contains(&actor) || muted.contains(&p.author) || verdict(id, p).is_some_and(|v| v.action == agora_core::labels::ListAction::Hide));
+            !listed && (show_removed || !(ms.is_hidden(id, &actor) || ms.is_hidden(&p.id, &p.author) || deleted.contains(id) || deleted.contains(&p.id)))
         }).map(|(id, (p, via, ts))| ItemMeta { id: *id, author: via.map_or(p.author, |v| v.1), ts: *ts, comments: comments.get(&p.id).copied().unwrap_or(0) }).collect();
         let t = now();
         let mut scored = rank::score_all(model, &items, votes, t);
@@ -545,7 +605,9 @@ impl Agora {
         scored.truncate(limit);
         Ok(scored.into_iter().map(|s| {
             let (p, via, _) = posts[&s.id].clone();
+            let label = verdict(&s.id, &p).map(|v| label_text(&v));
             FeedItem {
+                label,
                 removed: ms.is_hidden(&s.id, &s.author) || ms.is_hidden(&p.id, &p.author) || deleted.contains(&s.id),
                 saved: saved.contains(&p.id), link: p.link.as_deref().and_then(links::sanitize), author_trust: model.trust(&p.author),
                 score: s.score(), up: s.tally.up, down: s.tally.down, raw_up: s.tally.raw_up, raw_down: s.tally.raw_down, comments: s.comments,
@@ -563,6 +625,8 @@ impl Agora {
         let (model, votes, ms) = (&tb.0, &tb.1, &tb.2);
         let deleted = self.deleted(&c);
         let cms: Vec<_> = self.events_of_kind(&c, COMMENT).filter_map(|e| model::parse_comment(e).ok()).filter(|cm| cm.root == *post).collect();
+        let labels = self.label_state();
+        let mine = self.my_pubkeys();
         let items: Vec<ItemMeta> = cms.iter().map(|cm| ItemMeta { id: cm.id, author: cm.author, ts: cm.created_at, comments: 0 }).collect();
         let scored: HashMap<EventId, rank::Scored> = rank::score_all(model, &items, votes, now()).into_iter().map(|s| (s.id, s)).collect();
         let mut children: HashMap<EventId, Vec<&model::Comment>> = HashMap::new();
@@ -577,8 +641,11 @@ impl Agora {
             if out.len() > 10_000 || depth > 200 { break; }
             let cm = by_id[&id];
             let removed = ms.is_hidden(&cm.id, &cm.author) || deleted.contains(&cm.id);
-            let body = if removed && !self.store.data.settings.show_removed { "[removed]".to_string() } else { cm.body.clone() };
-            out.push(ThreadNode { id, author: cm.author, parent: cm.parent, body, depth, score: scored[&id].score(), removed, created_at: cm.created_at });
+            let own = mine.contains(&cm.author);
+            let v = if own { None } else { labels.verdict(Some(&c), &cm.id, &cm.author, &[]) };
+            let hidden = !own && (self.store.data.muted.contains(&cm.author) || v.as_ref().is_some_and(|v| v.action == agora_core::labels::ListAction::Hide));
+            let body = if removed && !self.store.data.settings.show_removed { "[removed]".to_string() } else if hidden { "[hidden by your mutes or lists]".to_string() } else { cm.body.clone() };
+            out.push(ThreadNode { id, author: cm.author, parent: cm.parent, body, depth, score: scored[&id].score(), removed, created_at: cm.created_at, label: v.map(|v| label_text(&v)) });
             if let Some(ch) = children.get(&id) { for c in ch.iter().rev() { stack.push((c.id, depth + 1)); } }
         }
         Ok(out)
@@ -760,6 +827,8 @@ impl Agora {
 
     /// Fetch regardless of data-saver mode: for media the user explicitly asked to load.
     pub async fn fetch_media_now(&self, c: &EventId, m: &MediaRef) -> Result<Vec<u8>> {
+        if self.store.data.settings.text_only { return msg("text-only mode is on: images and video are never loaded"); }
+        if self.label_state().blob_hidden(Some(c), &m.sha256) { return msg("this media is hidden by a list you subscribe to"); }
         let servers = self.joined(c)?.media.clone();
         Ok(media::fetch(self.pool.transport().as_ref(), m, &servers, &self.media_iso, 64 << 20).await?)
     }

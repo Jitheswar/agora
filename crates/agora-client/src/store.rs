@@ -107,7 +107,13 @@ pub enum StoreError {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PersonaRec { pub index: u32, pub label: String, pub iso: String, pub created: u64 }
+pub struct PersonaRec {
+    pub index: u32, pub label: String, pub iso: String, pub created: u64,
+    /// Burner persona: an independent random key, never derived from the seed and
+    /// never included in recovery kits or shards. Lost forever with this device.
+    #[serde(default)]
+    pub burner: Option<Secret>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Joined {
@@ -116,7 +122,20 @@ pub struct Joined {
     pub last_sync: u64,
     /// Local "fork view": replace the community's moderator set with these keys.
     pub mod_override: Option<Vec<PubKey>>,
+    /// Persona used in this community by default ("separate identity here").
+    #[serde(default)]
+    pub persona: Option<u32>,
+    /// Trust anchors from a starter pack signed by one of this community's moderators.
+    #[serde(default)]
+    pub anchors: Vec<PubKey>,
+    /// Don't apply the label lists this community's charter adopts.
+    #[serde(default)]
+    pub ignore_charter_lists: bool,
 }
+
+/// A read-only public Nostr feed (hashtags on public relays, read over Tor).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NostrFeed { pub name: String, pub relays: Vec<String>, pub hashtags: Vec<String> }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboxItem {
@@ -152,10 +171,14 @@ pub struct Settings {
     pub send_delay_mean_secs: u64,
     /// Remove audio tracks from uploaded videos by default.
     pub strip_audio: bool,
+    /// Text-only mode: never fetch or show images or video.
+    pub text_only: bool,
+    /// Opt-in: also send search words to directory relays (over a fresh Tor circuit each time).
+    pub remote_search: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { data_saver: false, budget_bytes: 32 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false, persona_switch_secs: 20, web_theme: "auto".into(), web_accent: None, plugin_blobs: vec![], send_delay_mean_secs: 0, strip_audio: false }
+        Self { data_saver: false, budget_bytes: 32 << 20, publish_jitter_ms: 1500, timestamp_fuzz_secs: 30, rules: String::new(), theme: None, plugins: vec![], show_removed: false, persona_switch_secs: 20, web_theme: "auto".into(), web_accent: None, plugin_blobs: vec![], send_delay_mean_secs: 0, strip_audio: false, text_only: false, remote_search: false }
     }
 }
 
@@ -173,6 +196,22 @@ pub struct Data {
     pub settings: Settings,
     /// (persona, unix time) of the last publish, for the persona-switch delay.
     pub last_publish: Option<(u32, u64)>,
+    /// Subscribed label lists (composable moderation), applied on this device only.
+    pub list_subs: Vec<agora_core::labels::Subscription>,
+    /// Private mutes: never published, never leave the device.
+    pub muted: Vec<PubKey>,
+    /// Subscribed community directories.
+    pub dir_subs: Vec<agora_proto::social::ObjRef>,
+    /// Relays where lists, directories and starter packs are looked up.
+    pub discovery_relays: Vec<String>,
+    /// Read-only public Nostr feeds.
+    pub nostr_feeds: Vec<NostrFeed>,
+    /// Starter packs the user accepted (ids).
+    pub accepted_packs: Vec<EventId>,
+    /// Starter packs accepted while offline, applied once the network is up.
+    pub pending_packs: Vec<Event>,
+    /// The first-run welcome has been completed.
+    pub onboarded: bool,
 }
 
 /// A secret string (hex seed) that is wiped from memory on drop and never printed.
@@ -224,7 +263,7 @@ pub fn community_of(ev: &Event) -> Option<EventId> {
 }
 
 fn is_governance(kind: u32) -> bool {
-    matches!(kind, kinds::COMMUNITY_GENESIS | kinds::CHARTER_REVISION | kinds::CHARTER_ENDORSE | kinds::MOD_ACTION | kinds::APPEAL | kinds::DELETION)
+    matches!(kind, kinds::COMMUNITY_GENESIS | kinds::CHARTER_REVISION | kinds::CHARTER_ENDORSE | kinds::MOD_ACTION | kinds::APPEAL | kinds::DELETION | kinds::LABEL_LIST | kinds::DIRECTORY | kinds::STARTER_PACK)
 }
 
 impl Store {

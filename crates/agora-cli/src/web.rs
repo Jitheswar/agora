@@ -13,6 +13,7 @@
 //!   text to copy into Tor Browser, never as clickable links or embeds.
 use agora_client::links::SafeLink;
 use agora_client::theme::strip_controls;
+use agora_client::store::Store;
 use agora_client::Agora;
 use agora_core::rank::Sort;
 use agora_proto::model::{self, Charter, ModActionKind, ModTarget, ReportReason};
@@ -28,12 +29,19 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+mod product;
+
 type F = HashMap<String, String>;
 /// sha256 -> verified blob, plus total bytes held.
 type MediaCache = (HashMap<String, Arc<Vec<u8>>>, usize);
 
 pub struct Ui {
-    a: tokio::sync::Mutex<Agora>,
+    /// None until the user creates or unlocks their store in the browser.
+    a: tokio::sync::Mutex<Option<Agora>>,
+    /// Where the store lives and how to open it (first-run / unlock / restore).
+    boot: Boot,
+    /// Tor bootstrap progress 0..=100 (100 when using an existing Tor or loopback).
+    tor_pct: std::sync::atomic::AtomicU8,
     token: String,
     csrf: String,
     port: u16,
@@ -109,7 +117,16 @@ fn shell(title: &str, nav: &str, body: &str) -> String {
         "<header><a class=brand href=\"/\">agora</a>{}</header><main>{}</main></body></html>"), esc(title), nav, body)
 }
 
+/// How the UI opens or creates the store.
+pub struct Boot { pub store: std::path::PathBuf, pub opts: agora_client::Options }
+
 impl Ui {
+    /// The unlocked client, or 503 if the store is still locked.
+    async fn app(&self) -> Result<tokio::sync::MappedMutexGuard<'_, Agora>, UiErr> {
+        let g = self.a.lock().await;
+        tokio::sync::MutexGuard::try_map(g, |o| o.as_mut()).map_err(|_| UiErr(StatusCode::SERVICE_UNAVAILABLE, "Agora is locked: open it with your passphrase first.".into()))
+    }
+    fn tor(&self) -> u8 { self.tor_pct.load(Ordering::Relaxed) }
     fn csrf(&self) -> String { format!("<input type=hidden name=csrf value=\"{}\">", self.csrf) }
 
     /// A one-button form posting to 'action' with hidden fields.
@@ -121,18 +138,21 @@ impl Ui {
     }
 
     async fn page(&self, title: &str, body: String) -> Response {
-        let a = self.a.lock().await;
+        let g = self.a.lock().await;
+        let Some(a) = g.as_ref() else { drop(g); return Html(shell(title, "", &body)).into_response(); };
         let cur = self.persona.load(Ordering::Relaxed);
         let mut opts = String::new();
         for p in a.personas() {
-            opts.push_str(&format!("<option value={}{}>{} ({})</option>", p.index, if p.index == cur { " selected" } else { "" }, esc(&p.label), short(&p.pubkey.to_hex())));
+            opts.push_str(&format!("<option value={}{}>{}{} ({})</option>", p.index, if p.index == cur { " selected" } else { "" }, esc(&p.label), if p.burner { " · burner" } else { "" }, short(&p.pubkey.to_hex())));
         }
         let pending = a.outbox_len();
-        drop(a);
-        let nav = format!(concat!("<nav><a href=\"/\">Communities</a><a href=\"/saved\">Saved</a><a href=\"/settings\">Settings</a>",
+        drop(g);
+        let tor = self.tor();
+        let status = if tor < 100 { format!("<span class=warn title=\"You can read what is on this device; posts are sent when the private connection is ready\">connecting privately… {tor}%</span>") } else { String::new() };
+        let nav = format!(concat!("<nav><a href=\"/\">Communities</a><a href=\"/discover\">Discover</a><a href=\"/search\">Search</a><a href=\"/saved\">Saved</a><a href=\"/settings\">Settings</a>",
             "<form class=inline method=post action=\"/persona\">{}<input type=hidden name=back value=\"/\"><select name=persona aria-label=persona>{}</select><button>use</button></form>",
-            "<form class=inline method=post action=\"/sync\">{}<input type=hidden name=back value=\"/\"><button title=\"fetch new posts over Tor\">sync</button></form>{}</nav>"),
-            self.csrf(), opts, self.csrf(), if pending > 0 { format!("<span class=warn>{pending} waiting to send</span>") } else { String::new() });
+            "<form class=inline method=post action=\"/sync\">{}<input type=hidden name=back value=\"/\"><button title=\"fetch new posts over Tor\">sync</button></form>{}{}</nav>"),
+            self.csrf(), opts, self.csrf(), if pending > 0 { format!("<span class=warn>{pending} waiting to send</span>") } else { String::new() }, status);
         Html(shell(title, &nav, &body)).into_response()
     }
 
@@ -171,6 +191,7 @@ pub fn router(ui: Arc<Ui>) -> Router {
         .route("/persona", post(persona))
         .route("/persona/new", post(persona_new))
         .route("/settings", post(settings_save))
+        .merge(product::routes(Router::new()))
         .layer(middleware::from_fn_with_state(ui.clone(), guard))
         .with_state(ui)
 }
@@ -189,6 +210,10 @@ async fn guard(State(ui): State<Arc<Ui>>, req: Request, next: Next) -> Response 
         let ok = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).map(str::trim)
             .any(|c| c.strip_prefix(&cookie_name).is_some_and(|t| ct_eq(t, &ui.token)));
         if !ok { return (StatusCode::UNAUTHORIZED, "open the login link printed by 'agora ui'").into_response(); }
+        // Locked or first run: everything except the start pages leads to them.
+        if !path.starts_with("/start") && req.method() == Method::GET && ui.a.lock().await.is_none() {
+            return harden(Redirect::to("/start").into_response());
+        }
     }
     if req.method() == Method::POST {
         if let Some(o) = h.get(header::ORIGIN) {
@@ -245,8 +270,8 @@ async fn theme_css(State(ui): State<Arc<Ui>>, headers: HeaderMap) -> Response {
     let authed = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).map(str::trim)
         .any(|c| c.strip_prefix(&format!("agora_{p}=")).is_some_and(|t| ct_eq(t, &ui.token)));
     let mut css = String::new();
-    if authed {
-        let a = ui.a.lock().await;
+    let g = ui.a.lock().await;
+    if let (true, Some(a)) = (authed, g.as_ref()) {
         let s = &a.store.data.settings;
         css.push_str(THEMES.iter().find(|t| t.0 == s.web_theme).map(|t| t.1).unwrap_or(""));
         if let Some(acc) = s.web_accent.as_deref().filter(|a| valid_accent(a)) { css.push_str(&format!(":root{{--accent:{acc}}}")); }
@@ -265,13 +290,13 @@ async fn plugin_add(State(ui): State<Arc<Ui>>, mut mp: Multipart) -> R {
     }
     if !ct_eq(&csrf, &ui.csrf) { return Err(UiErr(StatusCode::FORBIDDEN, "missing or bad CSRF token".into())); }
     if bytes.is_empty() { return Err(bad("choose a .wasm file")); }
-    ui.a.lock().await.add_plugin_bytes(&name, &bytes)?;
+    ui.app().await?.add_plugin_bytes(&name, &bytes)?;
     Ok(Redirect::to("/settings").into_response())
 }
 
 async fn plugin_remove(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let i: usize = field(&f, "i").parse().map_err(|_| bad("bad plugin"))?;
-    ui.a.lock().await.remove_plugin(i)?;
+    ui.app().await?.remove_plugin(i)?;
     Ok(Redirect::to("/settings").into_response())
 }
 
@@ -285,10 +310,10 @@ async fn login(State(ui): State<Arc<Ui>>, Query(q): Query<F>) -> Response {
 // ------------------------------------------------------------------ pages
 
 async fn home(State(ui): State<Arc<Ui>>) -> R {
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let mut b = String::from("<div class=card><h2>Your communities</h2>");
     let cs = a.joined_communities();
-    if cs.is_empty() { b.push_str("<p class=muted>You haven't joined any communities yet. Join one below with the id and server address someone shared with you, or start your own.</p>"); }
+    if cs.is_empty() { b.push_str("<p class=muted>You haven't joined any communities yet. <a href=\"/discover\">Discover communities</a>, open an invite someone sent you, or start your own below.</p>"); }
     b.push_str("<ul class=list>");
     for (c, n) in cs { b.push_str(&format!("<li><a href=\"/c/{c}\">{}</a> <span class=muted>{}</span></li>", esc(&n), short(&c.to_hex()))); }
     b.push_str("</ul></div>");
@@ -316,14 +341,32 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
     let c = eid(&id)?;
     let sort_s = q.get("sort").cloned().unwrap_or_else(|| "hot".into());
     let sort = parse_sort(&sort_s);
-    let mut a = ui.a.lock().await;
+    let mut a = ui.app().await?;
     let st = a.community_state(&c)?;
     let items = a.feed(&c, sort, 50)?;
     let data_saver = a.store.data.settings.data_saver;
+    let text_only = a.store.data.settings.text_only;
+    let acting = a.persona_for(&c, ui.me());
+    let persona_names: Vec<(u32, String, bool)> = a.personas().into_iter().map(|p| (p.index, p.label, p.burner)).collect();
+    let own_identity = a.store.data.communities.get(&c).and_then(|j| j.persona).is_some();
+    let ignore_lists = a.store.data.communities.get(&c).is_some_and(|j| j.ignore_charter_lists);
     drop(a);
     let here = format!("/c/{c}?sort={}", esc(&sort_s));
     let mut b = format!("<div class=card><h1>{}</h1><p>{}</p><details><summary>Rules &amp; moderators</summary><pre>{}</pre><p class=muted>{} moderators, {} needed to change the charter · <a href=\"/c/{c}/modlog\">public mod log</a> · <a href=\"/c/{c}/queue\">report queue</a> · <a href=\"/c/{c}/appeals\">appeals</a></p></details></div>",
         esc(&st.charter.name), esc(&st.charter.about), esc(&st.charter.rules), st.charter.mods.len(), st.charter.threshold);
+    let acting_name = persona_names.iter().find(|p| p.0 == acting).map(|p| format!("{}{}", p.1, if p.2 { " (burner)" } else { "" })).unwrap_or_default();
+    b.push_str(&format!("<div class=card><p>You post here as <b>{}</b>{}. ", esc(&acting_name), if own_identity { " — a separate identity used only in this community" } else { "" }));
+    if own_identity { b.push_str(&ui.button("/identity", &[("community", &c.to_hex()), ("mode", "shared"), ("back", &here)], "use my main identity here", "")); }
+    else {
+        b.push_str(&ui.button("/identity", &[("community", &c.to_hex()), ("mode", "separate"), ("back", &here)], "use a separate identity here", ""));
+        b.push_str(&ui.button("/identity", &[("community", &c.to_hex()), ("mode", "burner"), ("back", &here)], "separate burner identity", ""));
+    }
+    b.push_str(&format!(" <a class=btn href=\"/c/{c}/invite\">Invite people</a></p><p class=muted>Separate identities can't be linked to each other by anyone. A burner is never in your backups: lose this device and it is gone.</p>"));
+    if st.charter.lists.is_empty() { b.push_str("</div>"); } else {
+        b.push_str(&format!("<p class=muted>The moderators adopted {} shared filter list{} for this community. ", st.charter.lists.len(), if st.charter.lists.len() == 1 { "" } else { "s" }));
+        b.push_str(&ui.button("/charter-lists", &[("community", &c.to_hex()), ("ignore", if ignore_lists { "" } else { "1" }), ("back", &here)], if ignore_lists { "apply them again" } else { "don't apply them for me" }, ""));
+        b.push_str("</p></div>");
+    }
     b.push_str("<div class=tabs>");
     for s in ["hot", "best", "top", "rising", "new"] {
         b.push_str(&format!("<a class=\"{}\" href=\"/c/{c}?sort={s}\">{s}</a>", if s == sort_s { "on" } else { "" }));
@@ -333,7 +376,7 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
     for (n, f) in items.iter().enumerate() {
         let pid = f.post.id.to_hex();
         let thumb = match f.post.media.iter().position(|m| m.mime.starts_with("image/")) {
-            Some(i) if !data_saver && !f.removed => format!("<a href=\"/p/{pid}\"><img class=thumb alt=\"\"{} src=\"/m/{pid}/{i}\"></a>", if n < 6 { "" } else { " loading=lazy" }),
+            Some(i) if !data_saver && !text_only && !f.removed && f.label.is_none() => format!("<a href=\"/p/{pid}\"><img class=thumb alt=\"\"{} src=\"/m/{pid}/{i}\"></a>", if n < 6 { "" } else { " loading=lazy" }),
             _ => String::new(),
         };
         let mut meta = format!("{} · {} comments", ago(f.post.created_at), f.comments);
@@ -342,6 +385,7 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
         if let Some(l) = &f.link { meta.push_str(&format!(" · {}{}", esc(&l.host), if l.suspicious { " ⚠" } else { "" })); }
         if f.multiplier > 1.0 { meta.push_str(" · <span title=\"your feed rules or plugins\">↑ boosted by you</span>"); }
         if f.multiplier < 1.0 { meta.push_str(" · <span title=\"your feed rules or plugins\">↓ demoted by you</span>"); }
+        if let Some(l) = &f.label { meta.push_str(&format!(" · <span class=warn>⚠ {}</span>", esc(l))); }
         b.push_str(&format!("<article class=\"item{}\"><div class=votes>{}<span class=score>{:.0}</span>{}</div>{thumb}<div><a class=title href=\"/p/{pid}\">{}</a>{}{}<div class=muted>{meta}</div></div></article>",
             if f.removed { " removed" } else { "" },
             ui.button("/vote", &[("target", &pid), ("dir", "1"), ("back", &here)], "▲", "up"), f.score,
@@ -351,15 +395,15 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
     b.push_str(&format!(concat!("<details class=card><summary>New post</summary><form method=post action=\"/post\" enctype=\"multipart/form-data\">{}",
         "<input type=hidden name=community value=\"{}\"><label>Title<input name=title required maxlength=300></label>",
         "<label>Text<textarea name=body rows=5></textarea></label><label>Link (optional)<input name=link placeholder=\"https://…\"></label>",
-        "<label>Images / GIF / MP4 video (optional; location and camera data are removed before upload)<input type=file name=image multiple accept=\"image/png,image/jpeg,image/gif,image/webp,video/mp4\"></label>",
-        "<label class=row><input type=checkbox name=strip_audio value=1> Remove sound from videos (strongest privacy: no voice, no hidden audio data)</label>",
-        "<button>Post</button></form></details>"), ui.csrf(), c));
+        "{}",
+        "<button>Post</button></form></details>"), ui.csrf(), c, if text_only { "<p class=muted>Text-only mode is on: attachments are off.</p>".to_string() } else { concat!("<label>Images / GIF / MP4 video (optional; location and camera data are removed before upload)<input type=file name=image multiple accept=\"image/png,image/jpeg,image/gif,image/webp,video/mp4\"></label>",
+        "<label class=row><input type=checkbox name=strip_audio value=1> Remove sound from videos (strongest privacy: no voice, no hidden audio data)</label>").to_string() }));
     Ok(ui.page(&st.charter.name, b).await)
 }
 
 async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let pid = eid(&id)?;
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let ev = a.store.get(&pid).ok_or_else(|| UiErr(StatusCode::NOT_FOUND, "post not found (sync first?)".into()))?.ev.clone();
     let p = model::parse_post(&ev)?;
     let c = p.community;
@@ -367,10 +411,14 @@ async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let (_, ms) = a.moderation(&c)?;
     let thread = a.thread(&pid)?;
     let mine: Vec<PubKey> = a.personas().iter().map(|x| x.pubkey).collect();
-    let me_pk = a.personas().into_iter().find(|x| x.index == ui.me()).map(|x| x.pubkey);
+    let acting = a.persona_for(&c, ui.me());
+    let me_pk = a.personas().into_iter().find(|x| x.index == acting).map(|x| x.pubkey);
     let is_mod = me_pk.is_some_and(|k| st.charter.mods.contains(&k));
     let saved = a.store.data.saved.iter().any(|s| s.0 == pid);
     let data_saver = a.store.data.settings.data_saver;
+    let text_only = a.store.data.settings.text_only;
+    let label = if mine.contains(&p.author) { None } else { a.label_state().verdict(Some(&c), &pid, &p.author, &[]).map(|v| agora_client::app::label_text(&v)) };
+    let muted = a.store.data.muted.contains(&p.author);
     let joined = a.joined_communities();
     let show_removed = a.store.data.settings.show_removed;
     drop(a);
@@ -380,9 +428,11 @@ async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let mut b = format!("<div class=card><p class=muted><a href=\"/c/{c}\">{}</a> · by {}{} · {}</p><h1>{}</h1>",
         esc(&st.charter.name), short(&p.author.to_hex()), if mine.contains(&p.author) { " (you)" } else { "" }, ago(p.created_at), esc(&p.title));
     if removed { b.push_str("<p class=warn>Removed by the moderators. See the mod log; the author can appeal.</p>"); }
+    if let Some(l) = &label { b.push_str(&format!("<p class=warn>⚠ {} — from a list you subscribe to.</p>", esc(l))); }
     if !removed || show_removed {
         if let Some(l) = p.link.as_deref().and_then(agora_client::links::sanitize) { b.push_str(&link_html(&l)); }
-        for (i, m) in p.media.iter().enumerate() {
+        if text_only && !p.media.is_empty() { b.push_str(&format!("<p class=muted>{} image/video not shown: text-only mode is on.</p>", p.media.len())); }
+        for (i, m) in p.media.iter().enumerate().filter(|_| !text_only) {
             let src = format!("/m/{hex}/{i}");
             if data_saver {
                 b.push_str(&format!("<p><a class=btn href=\"{src}?load=1\">Load {} ({} KB) — data saver is on</a></p>", esc(&m.mime), m.size / 1024));
@@ -394,13 +444,15 @@ async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
             }
         }
         b.push_str(&format!("<div class=body>{}</div>", esc(&p.body).replace('\n', "<br>")));
+        b.push_str(&agora_links(&ui, &p.body));
     }
     // actions
     b.push_str("<div class=actions>");
     b.push_str(&ui.button("/vote", &[("target", &hex), ("dir", "1"), ("back", &here)], "▲ upvote", "up"));
     b.push_str(&ui.button("/vote", &[("target", &hex), ("dir", "-1"), ("back", &here)], "▼ downvote", "down"));
     b.push_str(&if saved { ui.button("/unsave", &[("id", &hex), ("back", &here)], "★ unsave", "") } else { ui.button("/save", &[("id", &hex), ("back", &here)], "☆ save", "") });
-    if me_pk == Some(p.author) { b.push_str(&ui.button("/delete", &[("id", &hex), ("back", &format!("/c/{c}"))], "delete", "danger")); }
+    if mine.contains(&p.author) { b.push_str(&delete_form(&ui, &hex, &format!("/c/{c}"))); }
+    else { b.push_str(&ui.button("/mute", &[("key", &p.author.to_hex()), ("back", &here), ("undo", if muted { "1" } else { "" })], if muted { "unmute author" } else { "mute author" }, "")); }
     b.push_str("</div>");
     let mut opts = String::new();
     for (jc, n) in &joined { opts.push_str(&format!("<option value=\"{jc}\"{}>{}</option>", if *jc == c { " selected" } else { "" }, esc(n))); }
@@ -426,10 +478,27 @@ async fn show_post(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
             ui.button("/vote", &[("target", &nid), ("dir", "-1"), ("back", &here)], "▼", "down"),
             ui.csrf(),
             if is_mod { ui.button("/mod", &[("community", &c.to_hex()), ("action", if n.removed { "reinstate" } else { "remove" }), ("target", &nid), ("back", &here)], if n.removed { "reinstate" } else { "remove" }, "danger") } else { String::new() },
-            if me_pk == Some(n.author) { ui.button("/delete", &[("id", &nid), ("back", &here)], "delete", "danger") } else { String::new() }));
+            if mine.contains(&n.author) { delete_form(&ui, &nid, &here) } else { String::new() }));
     }
     b.push_str("</div>");
     Ok(ui.page(&p.title, b).await)
+}
+
+/// Delete, with an honest explanation of what deletion can and cannot do.
+fn delete_form(ui: &Ui, id: &str, back: &str) -> String {
+    format!(concat!("<details class=inline><summary>delete</summary><p class=muted>Deleting asks every server of this community to remove it, and servers that follow the protocol stop serving it at once. ",
+        "It can't un-send it: people who already saw or saved it, and servers that ignore deletions, may keep a copy.</p>{}</details>"),
+        ui.button("/delete", &[("id", id), ("back", back)], "delete it", "danger"))
+}
+
+/// agora:// links in a post become buttons that open them inside Agora (never fetched automatically).
+fn agora_links(ui: &Ui, body: &str) -> String {
+    let mut s = String::new();
+    for l in agora_proto::social::AgoraLink::find_in(body) {
+        let label = match &l { agora_proto::social::AgoraLink::Community { id, .. } => format!("community {}", short(&id.to_hex())), agora_proto::social::AgoraLink::Invite(_) => "invite".into() };
+        s.push_str(&ui.button("/open", &[("link", &l.to_uri())], &format!("open {label} in Agora"), ""));
+    }
+    s
 }
 
 fn report_form(ui: &Ui, target: &str, here: &str) -> String {
@@ -441,7 +510,7 @@ fn report_form(ui: &Ui, target: &str, here: &str) -> String {
 
 async fn media(State(ui): State<Arc<Ui>>, Path((post, idx)): Path<(String, usize)>, Query(q): Query<F>) -> R {
     let pid = eid(&post)?;
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let ev = a.store.get(&pid).ok_or_else(|| bad("unknown post"))?.ev.clone();
     let p = model::parse_post(&ev)?;
     let m = p.media.get(idx).ok_or_else(|| bad("no such media"))?.clone();
@@ -471,7 +540,7 @@ async fn media(State(ui): State<Arc<Ui>>, Path((post, idx)): Path<(String, usize
 
 async fn modlog(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let c = eid(&id)?;
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let st = a.community_state(&c)?;
     let log = a.modlog(&c)?;
     let mine: Vec<PubKey> = a.personas().iter().map(|x| x.pubkey).collect();
@@ -491,7 +560,7 @@ async fn modlog(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
 
 async fn queue(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let c = eid(&id)?;
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let groups = a.mod_queue(&c)?;
     drop(a);
     let mut b = String::from("<div class=card><h2>Report queue</h2><p class=muted>Ordered by trust-weighted, cluster-dampened weight: a thousand bot reports count as at most one voice.</p><table><tr><th>weight</th><th>target</th><th>reports</th><th>voices</th><th>reasons</th></tr>");
@@ -505,11 +574,12 @@ async fn queue(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
 
 async fn appeals(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
     let c = eid(&id)?;
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let st = a.community_state(&c)?;
     let views = a.appeals(&c)?;
     let log = a.modlog(&c)?;
-    let me_pk = a.personas().into_iter().find(|x| x.index == ui.me()).map(|x| x.pubkey);
+    let acting = a.persona_for(&c, ui.me());
+    let me_pk = a.personas().into_iter().find(|x| x.index == acting).map(|x| x.pubkey);
     drop(a);
     let is_mod = me_pk.is_some_and(|k| st.charter.mods.contains(&k));
     let mut b = String::from("<div class=card><h2>Appeals</h2><table><tr><th>appeal</th><th>status</th><th>text</th><th></th></tr>");
@@ -527,7 +597,7 @@ async fn appeals(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> R {
 }
 
 async fn saved(State(ui): State<Arc<Ui>>) -> R {
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let posts = a.saved_posts();
     drop(a);
     let mut b = String::from("<div class=card><h2>Saved posts</h2><p class=muted>Saved posts are private: they live only in your encrypted store and are never sent anywhere.</p><ul class=list>");
@@ -540,13 +610,15 @@ async fn saved(State(ui): State<Arc<Ui>>) -> R {
 }
 
 async fn settings(State(ui): State<Arc<Ui>>) -> R {
-    let a = ui.a.lock().await;
+    let a = ui.app().await?;
     let s = a.store.data.settings.clone();
     let personas = a.personas();
     let plugins = a.plugin_names();
     drop(a);
     let chk = |b: bool| if b { " checked" } else { "" };
     let mut b = format!(concat!("<div class=card><h2>Settings</h2><form method=post action=\"/settings\">{}",
+        "<label class=row><input type=checkbox name=text_only value=1{}> Text-only mode: never load images or video, and post text only (least data, nothing visual to leak)</label>",
+        "<label class=row><input type=checkbox name=remote_search value=1{}> Allow searching servers (they see the search words, over a fresh Tor circuit, never who you are; off = search only this device)</label>",
         "<label class=row><input type=checkbox name=data_saver value=1{}> Data saver: don't load images or video unless I tap them</label>",
         "<label class=row><input type=checkbox name=show_removed value=1{}> Show text of removed posts (marked as removed)</label>",
         "<label>Wait before a different persona posts (seconds, randomized; makes your personas harder to link)<input type=number min=0 max=3600 name=persona_switch_secs value={}></label>",
@@ -555,7 +627,7 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
         "<label>Feed rules (one per line, e.g. <code>hide if title contains \"spoiler\"</code>, <code>boost 2 if has_media</code>)<textarea name=rules rows=4>{}</textarea></label>",
         "<label>Theme<select name=web_theme>{}</select></label>",
         "<label>Accent colour (optional)<input name=web_accent placeholder=\"#3b5bdb\" pattern=\"#[0-9a-fA-F]{{6}}\" value=\"{}\"></label>",
-        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, s.send_delay_mean_secs, chk(s.strip_audio), esc(&s.rules),
+        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.text_only), chk(s.remote_search), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, s.send_delay_mean_secs, chk(s.strip_audio), esc(&s.rules),
         THEMES.iter().map(|t| format!("<option{}>{}</option>", if t.0 == s.web_theme { " selected" } else { "" }, t.0)).collect::<String>(),
         esc(s.web_accent.as_deref().unwrap_or("")));
     b.push_str("<div class=card><h2>Ranking plugins</h2><p class=muted>Plugins are small WebAssembly programs that re-rank your feed on this device. They run in a sandbox with no access to the network, files, clock or your keys, and with strict time and memory limits; they can only return a score multiplier or “hide”.</p><ul class=list>");
@@ -564,7 +636,7 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
     b.push_str(&format!("</ul><form method=post action=\"/plugin\" enctype=\"multipart/form-data\">{}<label>Add a plugin (.wasm exporting <code>score</code>)<input type=file name=wasm accept=\".wasm,application/wasm\" required></label><button>Install</button></form></div>", ui.csrf()));
     b.push_str("<div class=card><h2>Personas</h2><p class=muted>Each persona has its own key and its own Tor circuits. Nobody can tell two personas belong to the same person.</p><ul class=list>");
     for p in personas { b.push_str(&format!("<li>#{} {} <code>{}</code></li>", p.index, esc(&p.label), p.pubkey)); }
-    b.push_str(&format!("</ul><form method=post action=\"/persona/new\">{}<label>New persona name (only you see this)<input name=label required maxlength=40></label><button>Create persona</button></form></div>", ui.csrf()));
+    b.push_str(&format!("</ul><form method=post action=\"/persona/new\">{}<label>New persona name (only you see this)<input name=label required maxlength=40></label><label class=row><input type=checkbox name=burner value=1> Burner: a throwaway key that is never in recovery kits (lose this device and it is gone)</label><button>Create persona</button></form></div>", ui.csrf()));
     Ok(ui.page("Settings", b).await)
 }
 
@@ -573,17 +645,19 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
 async fn join(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let c = eid(field(&f, "id").trim())?;
     let relay = field(&f, "relay").trim().to_string();
-    ui.a.lock().await.join(c, vec![relay]).await?;
+    ui.app().await?.join(c, vec![relay]).await?;
     Ok(Redirect::to(&format!("/c/{c}")).into_response())
 }
 
 fn lines(s: &str) -> Vec<String> { s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect() }
 
 async fn create(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
-    let mut a = ui.a.lock().await;
+    let mut a = ui.app().await?;
     let me = ui.me();
     let mods = vec![a.keys(me)?.public()];
-    let ch = Charter { name: field(&f, "name").trim().into(), about: field(&f, "about").into(), rules: field(&f, "rules").into(), mods, threshold: 1, relays: lines(field(&f, "relays")), media: lines(field(&f, "media")) };
+    let relays = lines(field(&f, "relays"));
+    for r in &relays { if !(r.starts_with("ws://") || r.starts_with("wss://")) { return Err(bad("server addresses start with ws:// (for example ws://….onion)")); } }
+    let ch = Charter { name: field(&f, "name").trim().into(), about: field(&f, "about").into(), rules: field(&f, "rules").into(), mods, threshold: 1, relays: lines(field(&f, "relays")), media: lines(field(&f, "media")), lists: vec![] };
     if ch.relays.is_empty() { return Err(bad("at least one server is required")); }
     let c = a.create_community(me, ch).await?;
     a.save()?;
@@ -613,10 +687,11 @@ async fn new_post(State(ui): State<Arc<Ui>>, mut mp: Multipart) -> R {
     let title = field(&f, "title").trim();
     if title.is_empty() { return Err(bad("a title is required")); }
     let link = Some(field(&f, "link").trim()).filter(|l| !l.is_empty());
-    let mut a = ui.a.lock().await;
+    let mut a = ui.app().await?;
     let keep = a.store.data.settings.strip_audio;
     if field(&f, "strip_audio") == "1" { a.store.data.settings.strip_audio = true; }
-    let r = a.post(ui.me(), c, title, field(&f, "body"), link, &files).await;
+    let me = a.persona_for(&c, ui.me());
+    let r = a.post(me, c, title, field(&f, "body"), link, &files).await;
     a.store.data.settings.strip_audio = keep;
     let r = r?;
     a.save()?;
@@ -627,8 +702,9 @@ async fn comment(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let p = eid(field(&f, "parent"))?;
     let body = field(&f, "body").trim();
     if body.is_empty() { return Err(bad("empty comment")); }
-    let mut a = ui.a.lock().await;
-    a.comment(ui.me(), p, body).await?;
+    let mut a = ui.app().await?;
+    let me = a.community_of_event(&p).map(|c| a.persona_for(&c, ui.me())).unwrap_or(ui.me());
+    a.comment(me, p, body).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
@@ -636,19 +712,21 @@ async fn comment(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
 async fn vote(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let t = eid(field(&f, "target"))?;
     let dir: i8 = match field(&f, "dir") { "1" => 1, "-1" => -1, _ => 0 };
-    let mut a = ui.a.lock().await;
-    a.vote(ui.me(), t, dir).await?;
+    let mut a = ui.app().await?;
+    let me = a.community_of_event(&t).map(|c| a.persona_for(&c, ui.me())).unwrap_or(ui.me());
+    a.vote(me, t, dir).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
 
-async fn save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.a.lock().await.save_post(eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
-async fn unsave(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.a.lock().await.unsave_post(&eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
+async fn save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.app().await?.save_post(eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
+async fn unsave(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R { ui.app().await?.unsave_post(&eid(field(&f, "id"))?)?; Ok(back(&f).into_response()) }
 
 async fn repost(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let (p, to) = (eid(field(&f, "id"))?, eid(field(&f, "to"))?);
-    let mut a = ui.a.lock().await;
-    a.repost(ui.me(), p, to).await?;
+    let mut a = ui.app().await?;
+    let me = a.persona_for(&to, ui.me());
+    a.repost(me, p, to).await?;
     a.save()?;
     Ok(Redirect::to(&format!("/c/{to}?sort=new")).into_response())
 }
@@ -656,16 +734,20 @@ async fn repost(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
 async fn report(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let t = eid(field(&f, "id"))?;
     let reason = ReportReason::parse(field(&f, "reason")).ok_or_else(|| bad("bad reason"))?;
-    let mut a = ui.a.lock().await;
-    a.report(ui.me(), t, reason, field(&f, "text")).await?;
+    let mut a = ui.app().await?;
+    let me = a.community_of_event(&t).map(|c| a.persona_for(&c, ui.me())).unwrap_or(ui.me());
+    a.report(me, t, reason, field(&f, "text")).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
 
 async fn delete(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let t = eid(field(&f, "id"))?;
-    let mut a = ui.a.lock().await;
-    a.delete(ui.me(), t).await?;
+    let mut a = ui.app().await?;
+    // Delete with the persona that wrote it.
+    let author = a.store.get(&t).map(|x| x.ev.pubkey);
+    let me = a.personas().into_iter().find(|p| Some(p.pubkey) == author).map(|p| p.index).ok_or_else(|| bad("you can only delete your own posts"))?;
+    a.delete(me, t).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
@@ -678,51 +760,61 @@ async fn moderate(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
         ModActionKind::Ban | ModActionKind::Unban => ModTarget::Key(PubKey::from_hex(field(&f, "target")).ok_or_else(|| bad("bad key"))?),
     };
     let appeal = match field(&f, "appeal") { "" => None, s => Some(eid(s)?) };
-    let mut a = ui.a.lock().await;
-    a.mod_action(ui.me(), c, action, target, field(&f, "reason"), appeal).await?;
+    let mut a = ui.app().await?;
+    let me = a.persona_for(&c, ui.me());
+    a.mod_action(me, c, action, target, field(&f, "reason"), appeal).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
 
 async fn appeal(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let (c, act) = (eid(field(&f, "community"))?, eid(field(&f, "action"))?);
-    let mut a = ui.a.lock().await;
-    a.appeal(ui.me(), c, act, field(&f, "text")).await?;
+    let mut a = ui.app().await?;
+    // Appeal as whichever of your personas was affected.
+    let affected = a.modlog(&c)?.into_iter().find(|e| e.action.id == act).and_then(|e| match e.action.target { ModTarget::Event(x) => a.store.get(&x).map(|c| c.ev.pubkey), ModTarget::Key(k) => Some(k) });
+    let me = a.personas().into_iter().find(|p| Some(p.pubkey) == affected).map(|p| p.index).unwrap_or(ui.me());
+    a.appeal(me, c, act, field(&f, "text")).await?;
     a.save()?;
     Ok(back(&f).into_response())
 }
 
 async fn sync(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
-    let mut a = ui.a.lock().await;
+    let mut a = ui.app().await?;
+    if !a.is_online() { return Err(UiErr(StatusCode::SERVICE_UNAVAILABLE, "Still connecting privately; showing what is on this device. Try again in a moment.".into())); }
     a.flush_outbox().await?;
     for (c, _) in a.joined_communities() { a.sync(&c).await?; }
+    let _ = a.sync_lists().await;
+    let _ = a.sync_directories().await;
+    let _ = a.sync_nostr_feeds().await;
     a.save()?;
     Ok(back(&f).into_response())
 }
 
 async fn persona(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     let i: u32 = field(&f, "persona").parse().map_err(|_| bad("bad persona"))?;
-    if !ui.a.lock().await.personas().iter().any(|p| p.index == i) { return Err(bad("no such persona")); }
+    if !ui.app().await?.personas().iter().any(|p| p.index == i) { return Err(bad("no such persona")); }
     ui.persona.store(i, Ordering::Relaxed);
     Ok(back(&f).into_response())
 }
 
 async fn persona_new(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
-    let mut a = ui.a.lock().await;
-    let p = a.new_persona(field(&f, "label").trim())?;
+    let mut a = ui.app().await?;
+    let p = if field(&f, "burner") == "1" { a.new_burner_persona(field(&f, "label").trim())? } else { a.new_persona(field(&f, "label").trim())? };
     a.save()?;
     ui.persona.store(p.index, Ordering::Relaxed);
     Ok(Redirect::to("/settings").into_response())
 }
 
 async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
-    let mut a = ui.a.lock().await;
+    let mut a = ui.app().await?;
     a.set_rules(field(&f, "rules"))?;
     a.store.data.settings.data_saver = field(&f, "data_saver") == "1";
     a.store.data.settings.show_removed = field(&f, "show_removed") == "1";
     if let Ok(s) = field(&f, "persona_switch_secs").parse::<u64>() { a.store.data.settings.persona_switch_secs = s.min(3600); }
     if let Ok(d) = field(&f, "send_delay").parse::<u64>() { a.store.data.settings.send_delay_mean_secs = d.min(agora_client::app::MAX_SEND_DELAY_SECS); }
     a.store.data.settings.strip_audio = field(&f, "strip_audio") == "1";
+    a.store.data.settings.text_only = field(&f, "text_only") == "1";
+    a.store.data.settings.remote_search = field(&f, "remote_search") == "1";
     let th = field(&f, "web_theme");
     if THEMES.iter().any(|t| t.0 == th) { a.store.data.settings.web_theme = th.to_string(); }
     let acc = field(&f, "web_accent").trim();
@@ -732,10 +824,30 @@ async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
 }
 
 /// Serve the UI until Ctrl-C. Prints the one-time login URL.
-pub async fn serve(a: Agora, port: u16, persona: u32) -> anyhow::Result<()> {
+/// `a` is None when the store is locked or does not exist yet (the browser shows
+/// the welcome / unlock page). With `tor`, the UI runs its own Tor and lets the user
+/// browse cached content while it bootstraps; actions are queued until it is ready.
+pub async fn serve(boot: Boot, a: Option<Agora>, port: u16, persona: u32, tor: Option<agora_net::tor::ManagedTor>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
-    let ui = Arc::new(Ui { a: tokio::sync::Mutex::new(a), token: rand_hex(), csrf: rand_hex(), port, persona: AtomicU32::new(persona), cache: Default::default() });
+    let a = a.map(|mut a| { if tor.is_some() { a.set_online(false); } a });
+    let ui = Arc::new(Ui { a: tokio::sync::Mutex::new(a), boot, tor_pct: std::sync::atomic::AtomicU8::new(if tor.is_some() { 0 } else { 100 }), token: rand_hex(), csrf: rand_hex(), port, persona: AtomicU32::new(persona), cache: Default::default() });
+    if let Some(mut t) = tor {
+        let bg = ui.clone();
+        tokio::spawn(async move {
+            loop {
+                let p = t.progress();
+                bg.tor_pct.store(p, Ordering::Relaxed);
+                if t.exited() { eprintln!("Tor stopped; Agora keeps working offline. See the tor.log next to your store."); break; }
+                if p >= 100 {
+                    let mut g = bg.a.lock().await;
+                    if let Some(a) = g.as_mut() { if !a.is_online() { let _ = a.go_online().await; } }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            drop(t);
+        });
+    }
     println!("Agora is running. Open this link in your browser (it works only on this computer):\n  http://127.0.0.1:{port}/login?t={}", ui.token);
     println!("Press Ctrl-C to stop.");
     use std::io::Write as _;
@@ -745,12 +857,13 @@ pub async fn serve(a: Agora, port: u16, persona: u32) -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            if let Ok(mut a) = bg.a.try_lock() { if a.outbox_len() > 0 { let _ = a.flush_outbox().await; } }
+            if bg.tor() < 100 { continue; }
+            if let Ok(mut g) = bg.a.try_lock() { if let Some(a) = g.as_mut() { if a.is_online() && a.outbox_len() > 0 { let _ = a.flush_outbox().await; } } }
         }
     });
     let app = router(ui.clone());
     axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
-    ui.a.lock().await.save()?;
+    if let Some(a) = ui.a.lock().await.as_mut() { a.save()?; }
     Ok(())
 }
 

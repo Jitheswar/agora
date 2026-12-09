@@ -13,6 +13,7 @@ path = "src/main.rs"
 agora-proto = { path = "../agora-proto" }
 agora-core = { path = "../agora-core" }
 agora-client = { path = "../agora-client" }
+agora-net = { path = "../agora-net" }
 tokio.workspace = true
 anyhow.workspace = true
 hex.workspace = true

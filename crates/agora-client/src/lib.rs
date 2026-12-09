@@ -4,6 +4,9 @@ pub mod keystore;
 pub mod links;
 pub mod media;
 pub mod pool;
+pub mod api;
+pub mod qr;
+pub mod recovery;
 pub mod store;
 pub mod theme;
 
