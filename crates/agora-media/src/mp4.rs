@@ -1,11 +1,23 @@
 //! Pure-Rust ISO-BMFF (MP4 / MOV) box walker and in-place metadata scrubber.
 //!
-//! Metadata is removed **without moving any byte**: every metadata box (`udta`, `meta`, `uuid`,
-//! `ilst`, QuickTime `©xyz` atoms, …) found anywhere in the walked tree is relabelled `free` and
-//! its payload zeroed, pre-existing `free`/`skip`/`wide` padding is zeroed (it frequently holds
-//! stale metadata left behind by editors), handler names in `hdlr` are blanked and the
-//! creation/modification times of `mvhd`, `tkhd` and `mdhd` are set to zero. Because sizes and
-//! positions are unchanged, chunk offsets (`stco`/`co64`) stay valid and the file still plays.
+//! Metadata is removed **without moving any byte**, using an **allowlist** of boxes (see
+//! [`box_allowed`], which justifies each entry): `ftyp`, `moov`, `mdat`, `mvhd`, `trak`, `tkhd`,
+//! `edts`/`elst`, `mdia`, `mdhd`, `hdlr`, `minf`, `vmhd`/`smhd`/`nmhd`/`sthd`, `dinf`/`dref`,
+//! `stbl`, `stsd`, `stts`, `ctts`, `stss`, `stsc`, `stsz`/`stz2`, `stco`/`co64`, the sample entries
+//! `avc1`–`avc4`/`hvc1`/`hev1` (children `avcC`/`hvcC`, `btrt`, `pasp`, `fiel`, and `colr` of type
+//! `nclx`/`nclc` only — ICC `prof`/`rICC` profiles carry free text) and `mp4a` (children `esds`,
+//! `btrt`, and a QuickTime `wave` holding `frma`/`mp4a`/`esds`/`enda`/terminator), each only in
+//! its proper parent. Every other box anywhere in the tree — `udta`, `meta`, `uuid`, `©xyz`
+//! atoms, unknown top-level boxes, `tref`, `iods`, optional tables such as `sdtp`/`sgpd`/`sbgp`,
+//! unknown sample-entry children, the sample entries of non-audio/video tracks — is relabelled
+//! `free` and its payload zeroed. `free`/`skip`/`wide` padding is zeroed (it frequently holds stale
+//! metadata left behind by editors). Inside allowlisted boxes, the free-form fields are blanked:
+//! creation/modification times of `mvhd`/`tkhd`/`mdhd`, the `hdlr` reserved/QuickTime
+//! manufacturer bytes and name, the reserved/QuickTime vendor fields and the *compressorname* of
+//! visual sample entries, the revision/vendor of `mp4a`, and every byte after the fields a box type
+//! defines (table entries per its entry count, the parsed part of `avcC`/`hvcC` — ISO/IEC 14496-15
+//! readers ignore trailing configuration bytes —, etc.). Because sizes and positions are
+//! unchanged, chunk offsets (`stco`/`co64`) stay valid and the file still plays.
 //!
 //! The walker is strictly bounds-checked: every size is validated against its parent, 64-bit
 //! `largesize` (size == 1) and to-end-of-parent (size == 0) boxes are supported, recursion is
@@ -19,32 +31,62 @@
 //! * **Non-audio/video tracks** — every track whose `mdia/hdlr` handler is neither `vide` nor
 //!   `soun` (timed metadata such as GoPro `gpmd` GPS telemetry or `camm` camera motion, `text`/
 //!   `sbtl`/`subt` subtitles and chapters, `tmcd` timecode, hint tracks, …): all sample bytes are
-//!   zeroed, and every `stsd` sample entry is zeroed after its 8-byte `SampleEntry` header.
-//! * **SEI in H.264 / HEVC video** — in `vide` tracks whose sample entry is `avc1`–`avc4`
-//!   (`avcC`) or `hvc1`/`hev1` (`hvcC`), each sample's length-prefixed NAL units are walked and
-//!   every SEI NAL unit (H.264 type 6, HEVC types 39/40, which carry e.g. user-data-unregistered
-//!   payloads with encoder strings, serial numbers or GPS) is rewritten in place into a filler-data
-//!   NAL unit of the same size (header, then `0xFF` bytes, then the `0x80` RBSP stop bit). SEI
-//!   arrays in `hvcC` are rewritten the same way.
+//!   zeroed, and their `stsd` sample entries are dropped (relabelled `free` and zeroed).
+//! * **H.264 / HEVC video** — each sample's length-prefixed NAL units are walked. Only NAL types
+//!   that cannot hold free-form data are kept: coded slices, parameter sets (SPS/PPS, plus VPS for
+//!   HEVC), access-unit delimiters and end-of-sequence/stream markers. Everything else — SEI
+//!   (H.264 type 6, HEVC 39/40: user-data-unregistered payloads with encoder strings, serial
+//!   numbers, GPS), SVC/MVC extension NAL units, reserved and *unspecified* types (used by
+//!   vendors for proprietary payloads), and filler whose content is not canonical — is rewritten
+//!   in place into a filler-data NAL unit of the same size (H.264 header `0x0C` / HEVC `FD_NUT`,
+//!   then `0xFF` bytes, then the `0x80` RBSP stop bit). Non-parameter-set arrays in `hvcC` are
+//!   rewritten the same way.
 //! * **Unreferenced `mdat` bytes** — anything inside a top-level `mdat` that is not a sample of
 //!   some track (stale data left by editors, deliberately hidden payloads, items of the blanked
 //!   `meta` boxes) is zeroed. This requires valid sample tables for *every* track, audio included.
+//!
+//! **Allowlist.** Audio/video tracks are accepted only if they use codecs whose in-band metadata
+//! is handled above; anything else fails with [`MediaError::UnsupportedFeature`] (see
+//! [`UNSUPPORTED_REASONS`]) in both [`sanitize`] and [`check_clean`]:
+//!
+//! * `vide` sample entries: `avc1`–`avc4`, `hvc1`, `hev1` only (no AV1, MPEG-4 Part 2, Motion-JPEG,
+//!   ProRes, VP8/9, …).
+//! * `soun` sample entries: `mp4a` only, whose `esds` is exactly ES_Descriptor(no URL) →
+//!   DecoderConfigDescriptor with objectTypeIndication `0x40` (MPEG-4 Audio) → an
+//!   AudioSpecificConfig of at most 8 bytes for AAC-LC (object type 2) or explicitly signalled
+//!   HE-AAC / HE-AACv2 (5 / 29 over an LC core), with a non-zero channel configuration (0 would
+//!   mean a program_config_element, which has a free-text comment field) → optional
+//!   SLConfigDescriptor, and nothing else.
+//! * No encrypted entries (`encv`/`enca`/…), no fragmented MP4 (`moof`: fragment samples are
+//!   described by `trun`, not `stbl`), and every `dref` entry must be self-contained (flag 1) with
+//!   no location string, so no sample lives in another file.
 //!
 //! Inconsistent tables (offsets past the end of the file or outside `mdat`, chunk tables that do
 //! not cover every sample, NAL lengths running past their sample, …) make [`sanitize`] fail
 //! rather than produce a half-scrubbed file, and the output is re-verified with [`check_clean`]
 //! before it is returned. Work is capped by [`MAX_SAMPLES`], [`MAX_NALS`] and a bound on the
-//! number of sample bytes inspected. Fragmented MP4 (`moof`) is rejected as unsupported, because
-//! fragment samples are described by `trun` boxes rather than `stbl`.
+//! number of sample bytes inspected.
 //!
-//! Limitations: frame pixels and audio are not re-encoded, so anything *visible or audible* in
-//! the media survives, as does sensor noise that could fingerprint the camera. Only SEI is
-//! removed from video bitstreams: other codecs (AV1 metadata OBUs, MPEG-4 Part 2 user data,
-//! Motion-JPEG frames with APP segments, ProRes, …) and encrypted entries are passed through
-//! untouched, as are VUI/SPS fields and audio-codec ancillary data (e.g. AAC fill/DSE elements).
-//! Samples referenced through external data references (`dref` URLs) are outside the file. The
-//! walker descends into `stsd` sample entries of the common audio/video codecs but not into
-//! unknown ones.
+//! **Residuals** (what an accepted, scrubbed file can still carry):
+//!
+//! * The media itself: pixels and audio are not re-encoded, so anything visible or audible
+//!   survives, as does sensor noise that could fingerprint the camera.
+//! * AAC raw data blocks are not parsed: fill elements (FIL, `id_syn_ele` 6) and data-stream
+//!   elements (DSE, 4) inside AAC frames could carry bytes. Finding them requires Huffman-decoding
+//!   the channel elements, which this module deliberately does not do. These are
+//!   audio-bitstream-internal, not container metadata; common encoders use FIL only for padding.
+//! * Parameter sets carry no free-form user data: H.264 SPS/PPS and their VUI are purely numeric
+//!   (profile/level, dimensions, aspect ratio, colour description, timing, HRD, bitstream
+//!   restrictions), as are HEVC VPS/SPS/PPS/VUI. HEVC's `vps/sps/pps_extension_data_flag` bits
+//!   (`*_extension_4bits`), bits after any NAL unit's RBSP stop bit, and the coded slice data
+//!   itself are not inspected; they are encoder-controlled capacity, not fields that devices
+//!   fill with metadata.
+//! * Numeric and flag fields of allowlisted boxes are kept as they are: brands in `ftyp`,
+//!   timescales, durations, track IDs, matrices, dimensions, volume, `mdhd` language code (which
+//!   hints at the recording device's locale), edit lists, sample timing/sizes/offsets, FullBox
+//!   version/flags, `avcC`/`hvcC` profile/level fields, `esds` buffer size/bitrates, `pasp`, `btrt`
+//!   and `nclx` colour values. They are needed for playback or carry no free text, but a few bits
+//!   of them could still be chosen arbitrarily by whoever wrote the file.
 
 use crate::MediaError;
 
@@ -225,10 +267,6 @@ fn time_range(d: &[u8], b: &BoxRef) -> Result<std::ops::Range<usize>, MediaError
     Ok(r)
 }
 
-fn is_timed_header(typ: &[u8; 4]) -> bool {
-    matches!(typ, b"mvhd" | b"tkhd" | b"mdhd")
-}
-
 /// Width/height (integer part of the 16.16 fixed-point fields) of a `tkhd` box.
 fn tkhd_dims(d: &[u8], b: &BoxRef) -> Option<(u32, u32)> {
     let off = match d.get(b.payload)? {
@@ -265,46 +303,34 @@ pub struct Mp4Sanitized {
     pub height: u32,
 }
 
+/// Width/height of the first `vide` track that has a `tkhd`.
+fn first_video_dims(d: &[u8], boxes: &[BoxRef]) -> (u32, u32) {
+    let mut track_dims: Option<(u32, u32)> = None;
+    for b in boxes {
+        match &b.typ {
+            b"trak" => track_dims = None,
+            b"tkhd" => track_dims = tkhd_dims(d, b),
+            b"hdlr" if b.parent == *b"mdia" => {
+                let handler = d.get(b.payload + 8..b.payload + 12).filter(|_| b.payload + 12 <= b.end);
+                if let (Some(b"vide"), Some(dims)) = (handler, track_dims) {
+                    return dims;
+                }
+            }
+            _ => {}
+        }
+    }
+    (0, 0)
+}
+
 /// Scrub metadata from an MP4/MOV file in place (see the module documentation).
 pub fn sanitize(input: &[u8]) -> Result<Mp4Sanitized, MediaError> {
     let boxes = walk(input)?;
     require_structure(&boxes)?;
     reject_fragmented(&boxes)?;
+    enforce_codec_allowlist(input, &boxes)?;
     let mut out = input.to_vec();
-    let (mut width, mut height) = (0, 0);
-    let mut found_video = false;
-    let mut track_dims: Option<(u32, u32)> = None;
-    for b in &boxes {
-        if is_metadata(&b.typ) {
-            // Size field(s) are kept, so the box still spans exactly the same bytes.
-            out[b.start + 4..b.start + 8].copy_from_slice(b"free");
-            out[b.payload..b.end].fill(0);
-        } else if is_padding(&b.typ) {
-            out[b.payload..b.end].fill(0);
-        } else if is_timed_header(&b.typ) {
-            let r = time_range(input, b)?;
-            out[r].fill(0);
-            if b.typ == *b"tkhd" {
-                track_dims = tkhd_dims(input, b);
-            }
-        } else if b.typ == *b"trak" {
-            track_dims = None;
-        } else if b.typ == *b"hdlr" {
-            // FullBox(4) pre_defined(4) handler_type(4) reserved(12) name(..)
-            let handler = input.get(b.payload + 8..b.payload + 12).filter(|_| b.payload + 12 <= b.end);
-            if b.parent == *b"mdia" && handler == Some(b"vide") && !found_video {
-                if let Some((w, h)) = track_dims {
-                    found_video = true;
-                    width = w;
-                    height = h;
-                }
-            }
-            let name = b.payload + 24;
-            if name < b.end {
-                out[name..b.end].fill(0);
-            }
-        }
-    }
+    let (width, height) = first_video_dims(input, &boxes);
+    process_boxes(input, &boxes, Some(&mut out))?;
     process_tracks(input, &boxes, Some(&mut out))?;
     // Defence in depth: overlapping or otherwise contradictory sample tables could leave the
     // scrub incomplete (e.g. one track's rewrite landing in another's zeroed samples). Never hand
@@ -318,42 +344,227 @@ pub fn sanitize(input: &[u8]) -> Result<Mp4Sanitized, MediaError> {
     Ok(Mp4Sanitized { bytes: out, width, height })
 }
 
-/// Reject MP4 files that still carry metadata boxes, non-zero header timestamps, non-zero
-/// padding, SEI NAL units in H.264/HEVC video samples (or `hvcC` arrays), or non-zero sample data
-/// / sample descriptions in tracks that are neither audio nor video. Fragmented files are
-/// rejected as unsupported. Sample tables and NAL length prefixes are parsed, but nothing is
-/// decoded.
+/// Reject MP4 files that still carry any box outside the allowlist (see [`box_allowed`]),
+/// non-zero padding, non-zero header timestamps / vendor / name fields / bytes trailing the parsed
+/// fields of an allowlisted box, SEI and other non-allowlisted NAL units in H.264/HEVC video (or
+/// their decoder configurations), non-zero sample data or sample descriptions in tracks that are
+/// neither audio nor video, or non-zero `mdat` bytes no track references. Codecs, encryption,
+/// external data references and fragmented files outside the allowlist fail with
+/// [`MediaError::UnsupportedFeature`]. Sample tables and NAL length prefixes are parsed, but
+/// nothing is decoded.
 pub fn check_clean(input: &[u8]) -> Result<(), MediaError> {
     let boxes = walk(input)?;
     require_structure(&boxes)?;
     reject_fragmented(&boxes)?;
-    for b in &boxes {
-        if is_metadata(&b.typ) {
-            return Err(MediaError::MetadataPresent(match &b.typ {
+    enforce_codec_allowlist(input, &boxes)?;
+    process_tracks(input, &boxes, None)?;
+    process_boxes(input, &boxes, None)
+}
+
+// ---- Box allowlist ----------------------------------------------------------------------------
+
+fn is_allowed_video_entry(typ: &[u8; 4]) -> bool {
+    matches!(typ, b"avc1" | b"avc2" | b"avc3" | b"avc4" | b"hvc1" | b"hev1")
+}
+
+/// Whether box `b` may stay (in its parent's context). Everything else is relabelled `free` and
+/// zeroed by [`sanitize`]. Each entry is either required to locate/decode/time the media or is a
+/// small fixed-layout numeric box; the free-form fields of allowed boxes (vendor codes, names,
+/// compressor names, trailing bytes) are blanked separately (see the module documentation).
+pub fn box_allowed(d: &[u8], b: &BoxRef) -> bool {
+    match (&b.parent, &b.typ) {
+        // File type (brands are needed to pick the demuxer), the movie and the media data.
+        (b"root", b"ftyp" | b"moov" | b"mdat") => true,
+        // Movie header (timescale/duration) and the tracks.
+        (b"moov", b"mvhd" | b"trak") => true,
+        // Track header (dimensions, matrix, enabled flags), edit list (A/V sync, B-frame delay,
+        // AAC priming), media.
+        (b"trak", b"tkhd" | b"edts" | b"mdia") => true,
+        (b"edts", b"elst") => true,
+        // Media header (timescale), handler (track type; its name is blanked), media info.
+        (b"mdia", b"mdhd" | b"hdlr" | b"minf") => true,
+        // Media-type headers (vmhd/smhd for A/V; nmhd/sthd keep scrubbed non-AV tracks
+        // well-formed), data information, sample table, QuickTime data handler.
+        (b"minf", b"vmhd" | b"smhd" | b"nmhd" | b"sthd" | b"dinf" | b"stbl" | b"hdlr") => true,
+        // Data references; entries are required to be self-contained and empty.
+        (b"dinf", b"dref") => true,
+        // Sample description, timing (stts/ctts), sync samples (seeking), sample-to-chunk, sizes
+        // and chunk offsets: all needed to locate and present samples. Optional tables (sdtp,
+        // sgpd/sbgp, cslg, stps, …) are not needed for playback and are dropped.
+        (b"stbl", b"stsd" | b"stts" | b"ctts" | b"stss" | b"stsc" | b"stsz" | b"stz2" | b"stco" | b"co64") => true,
+        // Sample entries of allowlisted codecs only (other codecs are rejected earlier; non-AV
+        // tracks' entries are dropped along with their samples).
+        (b"stsd", t) => is_allowed_video_entry(t) || t == b"mp4a",
+        // Decoder configuration, bitrate (numeric), pixel aspect ratio (numeric), and colour
+        // information of the numeric kinds only: `prof`/`rICC` carry ICC profiles, whose tags
+        // include free text (description, copyright, device model).
+        (b"avc1" | b"avc2" | b"avc3" | b"avc4", b"avcC") => true,
+        (b"hvc1" | b"hev1", b"hvcC") => true,
+        // `fiel` (QuickTime field order, 2 numeric bytes) is needed to display interlaced video.
+        (p, b"btrt" | b"pasp" | b"fiel") if is_allowed_video_entry(p) => true,
+        (p, b"colr") if is_allowed_video_entry(p) => matches!(d.get(b.payload..b.payload + 4), Some(b"nclx" | b"nclc")),
+        // AAC decoder configuration, directly or inside a QuickTime `wave` together with the
+        // format (`frma`), the QuickTime `mp4a` atom, endianness (`enda`) and the terminator.
+        (b"mp4a", b"esds" | b"wave" | b"btrt") => true,
+        (b"wave", b"frma" | b"mp4a" | b"esds" | b"enda" | [0, 0, 0, 0]) => true,
+        _ => false,
+    }
+}
+
+const TRAILING: &str = "mp4 trailing data in box";
+const FIELD: &str = "mp4 vendor or name field";
+const TIMES: &str = "mp4 creation/modification time";
+
+type ZeroRanges = Vec<(std::ops::Range<usize>, &'static str)>;
+
+/// The payload of `b` is `n` bytes of fields; anything after them must be zero.
+fn fixed(b: &BoxRef, n: usize) -> Result<ZeroRanges, MediaError> {
+    let at = b.payload.checked_add(n).filter(|&a| a <= b.end).ok_or_else(|| MediaError::malformed(format!("truncated mp4 '{}' box", String::from_utf8_lossy(&b.typ))))?;
+    Ok(vec![(at..b.end, TRAILING)])
+}
+
+/// FullBox table: `count` (u32 at payload + `count_at`) entries of `each` bytes from payload + `head`.
+fn table(d: &[u8], b: &BoxRef, count_at: usize, head: usize, each: usize) -> Result<ZeroRanges, MediaError> {
+    let count = be32(d, b.payload + count_at).filter(|_| b.payload + count_at + 4 <= b.end).ok_or_else(|| bad_table("truncated"))? as usize;
+    let len = count.checked_mul(each).and_then(|l| l.checked_add(head)).ok_or_else(|| bad_table("entry count overflows"))?;
+    fixed(b, len)
+}
+
+/// Byte ranges of allowlisted box `b` that must be zero: timestamps, vendor/name fields and any
+/// bytes after the fields the box type defines.
+fn must_be_zero(d: &[u8], b: &BoxRef) -> Result<ZeroRanges, MediaError> {
+    let p = b.payload;
+    let version = || d.get(p).copied().filter(|_| p < b.end);
+    Ok(match (&b.parent, &b.typ) {
+        (_, t @ (b"mvhd" | b"tkhd" | b"mdhd")) => {
+            let times = time_range(d, b)?;
+            let v1 = version() == Some(1);
+            let n = match (t, v1) {
+                (b"mvhd", false) => 100,
+                (b"mvhd", true) => 112,
+                (b"tkhd", false) => 84,
+                (b"tkhd", true) => 96,
+                (_, false) => 24,
+                (_, true) => 36,
+            };
+            let mut v = fixed(b, n)?;
+            v.push((times, TIMES));
+            v
+        }
+        // FullBox(4) pre_defined/component type(4) handler_type(4) reserved / QuickTime
+        // manufacturer + flags (12) name(..): blank everything after handler_type.
+        (_, b"hdlr") => {
+            fixed(b, 12)?;
+            vec![(p + 12..b.end, FIELD)]
+        }
+        (_, b"vmhd") => fixed(b, 12)?,
+        (_, b"smhd") => fixed(b, 8)?,
+        (_, b"nmhd" | b"sthd") => fixed(b, 4)?,
+        (_, b"elst") => table(d, b, 4, 8, if version() == Some(1) { 20 } else { 12 })?,
+        (_, b"stts" | b"ctts" | b"co64") => table(d, b, 4, 8, 8)?,
+        (_, b"stss" | b"stco") => table(d, b, 4, 8, 4)?,
+        (_, b"stsc") => table(d, b, 4, 8, 12)?,
+        (_, b"stsz") => {
+            if be32(d, p + 4).filter(|_| p + 8 <= b.end).ok_or_else(|| bad_table("truncated"))? == 0 {
+                table(d, b, 8, 12, 4)?
+            } else {
+                fixed(b, 12)?
+            }
+        }
+        (_, b"stz2") => {
+            let bits = d.get(p + 7).filter(|_| p + 12 <= b.end).ok_or_else(|| bad_table("truncated"))?;
+            let count = be32(d, p + 8).ok_or_else(|| bad_table("truncated"))? as usize;
+            let bytes = match bits {
+                4 => count.div_ceil(2),
+                8 | 16 => count.checked_mul(usize::from(bits / 8)).ok_or_else(|| bad_table("entry count overflows"))?,
+                _ => return Err(bad_table("invalid stz2 field size")),
+            };
+            fixed(b, bytes.checked_add(12).ok_or_else(|| bad_table("entry count overflows"))?)?
+        }
+        (_, b"dref") => {
+            let count = be32(d, p + 4).filter(|_| p + 8 <= b.end).ok_or_else(|| MediaError::malformed("malformed mp4 dref"))?;
+            let mut q = p + 8;
+            for _ in 0..count {
+                let size = be32(d, q).filter(|_| b.end - q >= 8).ok_or_else(|| MediaError::malformed("malformed mp4 dref"))? as usize;
+                if size < 8 || size > b.end - q {
+                    return Err(MediaError::malformed("malformed mp4 dref"));
+                }
+                q += size;
+            }
+            vec![(q..b.end, TRAILING)]
+        }
+        // major_brand, minor_version, compatible_brands: a whole number of 4-byte brands.
+        (_, b"ftyp") => fixed(b, (b.end - p).max(8) / 4 * 4)?,
+        // SampleEntry reserved(6) / VisualSampleEntry pre_defined+reserved (QuickTime version,
+        // revision, vendor, temporal/spatial quality) / reserved / compressorname (free text).
+        (b"stsd", t) if is_allowed_video_entry(t) => vec![(p..p + 6, FIELD), (p + 8..p + 24, FIELD), (p + 36..p + 40, FIELD), (p + 42..p + 74, FIELD)],
+        // SampleEntry reserved(6) / AudioSampleEntry revision + QuickTime vendor.
+        (b"stsd", b"mp4a") => vec![(p..p + 6, FIELD), (p + 10..p + 16, FIELD)],
+        (_, b"avcC") => vec![(avcc_parse(d, b)?.0..b.end, TRAILING)],
+        (_, b"hvcC") => vec![(hvcc_scan(d, b, &mut Budget::new(d.len()))?.2..b.end, TRAILING)],
+        (_, b"btrt") => fixed(b, 12)?,
+        (_, b"pasp") => fixed(b, 8)?,
+        (_, b"fiel") => fixed(b, 2)?,
+        (_, b"colr") => fixed(b, if d.get(p..p + 4) == Some(b"nclx") { 11 } else { 10 })?,
+        (b"wave", b"frma" | b"mp4a") => fixed(b, 4)?,
+        (b"wave", b"enda") => fixed(b, 2)?,
+        (b"wave", [0, 0, 0, 0]) => fixed(b, 0)?,
+        _ => Vec::new(),
+    })
+}
+
+/// Scrub (`out` is `Some`) or verify (`out` is `None`) the box tree: padding is zeroed, boxes
+/// outside the allowlist become zero-filled `free` boxes of the same size, and the
+/// [`must_be_zero`] ranges of allowlisted boxes are zeroed. Always reads from `d`.
+fn process_boxes(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> Result<(), MediaError> {
+    // End of the most recent dropped box: its descendants are already zeroed.
+    let mut dropped_until = 0;
+    for b in boxes {
+        if b.start < dropped_until {
+            continue;
+        }
+        if is_padding(&b.typ) {
+            zero_range(d, out.as_deref_mut(), b.payload..b.end, "mp4 padding box with data")?;
+        } else if !box_allowed(d, b) {
+            let why = match &b.typ {
                 b"udta" => "mp4 udta box",
                 b"meta" => "mp4 meta box",
                 b"uuid" => "mp4 uuid box",
-                _ => "mp4 metadata box",
-            }));
-        }
-        if is_padding(&b.typ) && input[b.payload..b.end].iter().any(|&x| x != 0) {
-            return Err(MediaError::MetadataPresent("mp4 padding box with data"));
-        }
-        if is_timed_header(&b.typ) {
-            let r = time_range(input, b)?;
-            if input[r].iter().any(|&x| x != 0) {
-                return Err(MediaError::MetadataPresent("mp4 creation/modification time"));
+                t if is_metadata(t) => "mp4 metadata box",
+                _ => "mp4 non-allowlisted box",
+            };
+            match out.as_deref_mut() {
+                // Size field(s) are kept, so the box still spans exactly the same bytes.
+                Some(o) => {
+                    o[b.start + 4..b.start + 8].copy_from_slice(b"free");
+                    o[b.payload..b.end].fill(0);
+                }
+                None => return Err(MediaError::MetadataPresent(why)),
+            }
+            dropped_until = b.end;
+        } else {
+            for (r, why) in must_be_zero(d, b)? {
+                zero_range(d, out.as_deref_mut(), r, why)?;
             }
         }
     }
-    process_tracks(input, &boxes, None)
+    Ok(())
+}
+
+/// Enforce the codec / data-reference allowlist on every track (before anything is scrubbed, so
+/// that unsupported files are reported as such rather than as "metadata present").
+fn enforce_codec_allowlist(d: &[u8], boxes: &[BoxRef]) -> Result<(), MediaError> {
+    for t in tracks(boxes)? {
+        check_allowlist(d, &t, handler_type(d, &t))?;
+    }
+    Ok(())
 }
 
 fn reject_fragmented(boxes: &[BoxRef]) -> Result<(), MediaError> {
     // Fragment samples are described by trun boxes, which this module does not map; scrubbing
     // only the stbl-described samples would leave fragment SEI / metadata tracks in place.
     if boxes.iter().any(|b| b.typ == *b"moof") {
-        return Err(MediaError::Unsupported);
+        return Err(MediaError::UnsupportedFeature("fragmented mp4 (moof)"));
     }
     Ok(())
 }
@@ -380,7 +591,7 @@ impl Budget {
     }
 }
 
-/// The boxes of one \`trak\` that matter for locating and interpreting its samples.
+/// The boxes of one `trak` that matter for locating and interpreting its samples.
 #[derive(Default)]
 struct Track {
     hdlr: Option<BoxRef>,
@@ -389,10 +600,13 @@ struct Track {
     stsc: Option<BoxRef>,
     stco: Option<BoxRef>,
     co64: Option<BoxRef>,
-    /// Sample entries (children of \`stsd\`), in order.
+    /// Sample entries (children of `stsd`), in order.
     entries: Vec<BoxRef>,
-    /// \`avcC\`/\`hvcC\` child of each entry.
+    /// Decoder configuration of each entry: `avcC`/`hvcC`, or `esds` (directly below the entry or
+    /// inside a QuickTime `wave`).
     configs: Vec<Option<BoxRef>>,
+    /// `minf/dinf/dref`.
+    dref: Option<BoxRef>,
 }
 
 fn set_once(slot: &mut Option<BoxRef>, b: &BoxRef) -> Result<(), MediaError> {
@@ -407,11 +621,11 @@ fn path_is(stack: &[(usize, [u8; 4])], want: &[&[u8; 4]]) -> bool {
     stack.len() == want.len() && stack.iter().zip(want).all(|((_, t), w)| t == *w)
 }
 
-/// Collect every \`trak\` with the boxes on its \`mdia/minf/stbl\` path.
+/// Collect every `trak` with the boxes on its `mdia/minf/stbl` path.
 fn tracks(boxes: &[BoxRef]) -> Result<Vec<Track>, MediaError> {
     let mut out = Vec::new();
     for (i, trak) in boxes.iter().enumerate() {
-        if trak.typ != *b"trak" {
+        if trak.typ != *b"trak" || trak.parent != *b"moov" || trak.depth != 1 {
             continue;
         }
         let mut t = Track::default();
@@ -435,7 +649,13 @@ fn tracks(boxes: &[BoxRef]) -> Result<Vec<Track>, MediaError> {
             } else if path_is(&stack, &[b"mdia", b"minf", b"stbl", b"stsd"]) {
                 t.entries.push(*b);
                 t.configs.push(None);
-            } else if stack.len() == 5 && path_is(&stack[..4], &[b"mdia", b"minf", b"stbl", b"stsd"]) && matches!(&b.typ, b"avcC" | b"hvcC") {
+            } else if path_is(&stack, &[b"mdia", b"minf", b"dinf"]) && b.typ == *b"dref" {
+                set_once(&mut t.dref, b)?;
+            } else if stack.len() >= 5
+                && path_is(&stack[..4], &[b"mdia", b"minf", b"stbl", b"stsd"])
+                && (stack.len() == 5 || (stack.len() == 6 && stack[5].1 == *b"wave"))
+                && matches!(&b.typ, b"avcC" | b"hvcC" | b"esds")
+            {
                 if let Some(slot) = t.configs.last_mut() {
                     set_once(slot, b)?;
                 }
@@ -459,7 +679,7 @@ fn bad_table(what: &str) -> MediaError {
 
 enum Sizes<'a> {
     Constant(usize),
-    /// Packed entries of \`bits\` (4, 8, 16 or 32) bits each.
+    /// Packed entries of `bits` (4, 8, 16 or 32) bits each.
     Table { tab: &'a [u8], bits: u8 },
 }
 
@@ -467,9 +687,9 @@ enum Sizes<'a> {
 struct SampleTable<'a> {
     count: usize,
     sizes: Sizes<'a>,
-    /// \`stsc\` entries, 12 bytes each.
+    /// `stsc` entries, 12 bytes each.
     stsc: &'a [u8],
-    /// Chunk offsets, \`width\` (4 or 8) bytes each.
+    /// Chunk offsets, `width` (4 or 8) bytes each.
     offsets: &'a [u8],
     width: usize,
 }
@@ -478,7 +698,7 @@ fn payload<'a>(d: &'a [u8], b: &BoxRef) -> &'a [u8] {
     &d[b.payload..b.end]
 }
 
-/// \`count\` entries of \`each\` bytes starting at \`at\` within \`p\`.
+/// `count` entries of `each` bytes starting at `at` within `p`.
 fn entries(p: &[u8], at: usize, count: usize, each: usize) -> Result<&[u8], MediaError> {
     let len = count.checked_mul(each).ok_or_else(|| bad_table("entry count overflows"))?;
     let end = at.checked_add(len).ok_or_else(|| bad_table("entry count overflows"))?;
@@ -556,8 +776,8 @@ impl SampleTable<'_> {
         usize::try_from(v).map_err(|_| bad_table("chunk offset out of range"))
     }
 
-    /// Call \`f(budget, byte range, sample_description_index)\` for every non-empty sample, in
-    /// decoding order. Every range is checked to lie inside one of \`mdats\` (sorted, disjoint).
+    /// Call `f(budget, byte range, sample_description_index)` for every non-empty sample, in
+    /// decoding order. Every range is checked to lie inside one of `mdats` (sorted, disjoint).
     fn for_each(
         &self,
         mdats: &[std::ops::Range<usize>],
@@ -638,7 +858,7 @@ fn nal_format(d: &[u8], entry: &BoxRef, config: Option<BoxRef>) -> Result<Option
     Ok(Some(NalFormat { len_size: usize::from(byte & 3) + 1, hevc }))
 }
 
-/// Whether \`nal\` (header first, no length prefix) is an SEI NAL unit.
+/// Whether `nal` (header first, no length prefix) is an SEI NAL unit.
 fn is_sei(nal: &[u8], hevc: bool) -> bool {
     match nal.first() {
         Some(&b) if hevc => matches!((b >> 1) & 0x3F, 39 | 40),
@@ -647,8 +867,42 @@ fn is_sei(nal: &[u8], hevc: bool) -> bool {
     }
 }
 
+/// NAL unit types that are kept as they are. H.264: coded slices (1–5), SPS (7), PPS (8), access
+/// unit delimiter (9), end of sequence/stream (10, 11). HEVC: VCL types 0–9 and 16–21, VPS (32),
+/// SPS (33), PPS (34), AUD (35), EOS (36), EOB (37). None of these has a free-form user-data
+/// field. Everything else (SEI, SVC/MVC extensions, reserved and *unspecified* types, which
+/// vendors use for proprietary payloads) is turned into filler.
+fn nal_allowed(nal: &[u8], hevc: bool) -> bool {
+    match nal.first() {
+        None => true,
+        Some(&b) if hevc => matches!((b >> 1) & 0x3F, 0..=9 | 16..=21 | 32..=37),
+        Some(&b) => matches!(b & 0x1F, 1..=5 | 7..=11),
+    }
+}
+
+/// Whether `nal` is exactly what [`to_filler`] produces (so filler cannot carry data either).
+fn is_canonical_filler(nal: &[u8], hevc: bool) -> bool {
+    let (ok, header) = match nal {
+        [] => return false,
+        [b, rest @ ..] if hevc => ((b & 0xFE) == 38 << 1 && rest.first().is_none_or(|t| t & 0x07 != 0), 2),
+        [b, ..] => (*b == 0x0C, 1),
+    };
+    ok && (nal.len() <= header || (nal[nal.len() - 1] == 0x80 && nal[header..nal.len() - 1].iter().all(|&x| x == 0xFF)))
+}
+
+/// Reason a NAL unit must be rewritten, or `None` if it may stay.
+fn nal_verdict(nal: &[u8], hevc: bool) -> Option<&'static str> {
+    if nal_allowed(nal, hevc) || is_canonical_filler(nal, hevc) {
+        None
+    } else if is_sei(nal, hevc) {
+        Some("mp4 SEI NAL unit")
+    } else {
+        Some("mp4 non-allowlisted NAL unit")
+    }
+}
+
 /// Overwrite a NAL unit with a filler-data NAL unit of exactly the same size: H.264 type 12 /
-/// HEVC \`FD_NUT\` (38) header, \`0xFF\` filler bytes, then the \`0x80\` RBSP stop bit (when there is
+/// HEVC `FD_NUT` (38) header, `0xFF` filler bytes, then the `0x80` RBSP stop bit (when there is
 /// room for it). For HEVC the layer id and temporal id of the original header are kept.
 fn to_filler(nal: &mut [u8], hevc: bool) {
     let header = if hevc {
@@ -672,8 +926,9 @@ fn to_filler(nal: &mut [u8], hevc: bool) {
     }
 }
 
-/// Byte ranges (relative to \`sample\`) of every SEI NAL unit in a length-prefixed sample.
-fn sei_in_sample(sample: &[u8], fmt: NalFormat, budget: &mut Budget) -> Result<Vec<std::ops::Range<usize>>, MediaError> {
+/// NAL units of a length-prefixed sample that must be rewritten into filler: (range relative to
+/// `sample`, reason).
+fn nals_to_scrub(sample: &[u8], fmt: NalFormat, budget: &mut Budget) -> Result<Vec<(std::ops::Range<usize>, &'static str)>, MediaError> {
     let mut found = Vec::new();
     let mut p = 0;
     while p < sample.len() {
@@ -690,17 +945,20 @@ fn sei_in_sample(sample: &[u8], fmt: NalFormat, budget: &mut Budget) -> Result<V
             return Err(MediaError::malformed("NAL unit runs past the end of its sample"));
         }
         Budget::take(&mut budget.nals, 1)?;
-        if is_sei(&sample[p..p + n], fmt.hevc) {
-            found.push(p..p + n);
+        if let Some(why) = nal_verdict(&sample[p..p + n], fmt.hevc) {
+            found.push((p..p + n, why));
         }
         p += n;
     }
     Ok(found)
 }
 
-/// SEI content of an \`hvcC\` box: offsets of array headers whose NAL type is SEI and ranges of
-/// SEI NAL units (absolute offsets into \`d\`).
-fn hvcc_sei(d: &[u8], c: &BoxRef, budget: &mut Budget) -> Result<(Vec<usize>, Vec<std::ops::Range<usize>>), MediaError> {
+/// NAL units to rewrite: (absolute range into `d`, reason).
+type Rewrites = Vec<(std::ops::Range<usize>, &'static str)>;
+
+/// Parameter-set arrays of an `hvcC` box: offsets of array headers whose NAL type is not
+/// VPS/SPS/PPS/filler, and NAL units that are not VPS/SPS/PPS or canonical filler.
+fn hvcc_scan(d: &[u8], c: &BoxRef, budget: &mut Budget) -> Result<(Vec<usize>, Rewrites, usize), MediaError> {
     let truncated = || MediaError::malformed("truncated hvcC");
     let end = c.end;
     let mut q = c.payload + 22;
@@ -711,7 +969,7 @@ fn hvcc_sei(d: &[u8], c: &BoxRef, budget: &mut Budget) -> Result<(Vec<usize>, Ve
         if end - q < 3 {
             return Err(truncated());
         }
-        if matches!(d[q] & 0x3F, 39 | 40) {
+        if !matches!(d[q] & 0x3F, 32..=34 | 38) {
             types.push(q);
         }
         let count = be16(d, q + 1).ok_or_else(truncated)?;
@@ -726,18 +984,262 @@ fn hvcc_sei(d: &[u8], c: &BoxRef, budget: &mut Budget) -> Result<(Vec<usize>, Ve
                 return Err(truncated());
             }
             Budget::take(&mut budget.nals, 1)?;
-            if is_sei(&d[q..q + n], true) {
-                nals.push(q..q + n);
+            let nal = &d[q..q + n];
+            let param_set = nal.first().is_some_and(|b| matches!((b >> 1) & 0x3F, 32..=34));
+            if !param_set && !is_canonical_filler(nal, true) {
+                nals.push((q..q + n, if is_sei(nal, true) { "mp4 SEI NAL unit" } else { "mp4 non-allowlisted NAL unit" }));
             }
             q += n;
         }
     }
-    Ok((types, nals))
+    Ok((types, nals, q))
 }
 
-/// Scrub (\`out\` is \`Some\`) or verify (\`out\` is \`None\`) the sample data of every track: zero
+/// Parse an `avcC` box: end of the parsed fields (absolute offset), and parameter-set NAL units
+/// that are not allowlisted (e.g. an SEI smuggled into the SPS list) as rewrites.
+fn avcc_parse(d: &[u8], c: &BoxRef) -> Result<(usize, Rewrites), MediaError> {
+    let truncated = || MediaError::malformed("truncated avcC");
+    let end = c.end;
+    let byte = |q: usize| d.get(q).copied().filter(|_| q < end).ok_or_else(truncated);
+    let profile = byte(c.payload + 1)?;
+    let mut q = c.payload + 5;
+    let mut nals = Vec::new();
+    let mut list = |q: &mut usize, count: usize| -> Result<(), MediaError> {
+        for _ in 0..count {
+            let n = usize::from(be16(d, *q).filter(|_| end - *q >= 2).ok_or_else(truncated)?);
+            *q += 2;
+            if n > end - *q {
+                return Err(truncated());
+            }
+            if let Some(why) = nal_verdict(&d[*q..*q + n], false) {
+                nals.push((*q..*q + n, why));
+            }
+            *q += n;
+        }
+        Ok(())
+    };
+    let sps = usize::from(byte(q)? & 0x1F);
+    q += 1;
+    list(&mut q, sps)?;
+    let pps = usize::from(byte(q)?);
+    q += 1;
+    list(&mut q, pps)?;
+    // High profiles may append chroma format, bit depths and SPS extensions (ISO/IEC 14496-15).
+    if matches!(profile, 100 | 110 | 122 | 144) && end - q >= 4 {
+        let ext = usize::from(byte(q + 3)?);
+        q += 4;
+        list(&mut q, ext)?;
+    }
+    Ok((q, nals))
+}
+
+// ---- Codec / data-reference allowlist ----------------------------------------------------------
+
+/// Reasons [`MediaError::UnsupportedFeature`] can carry for MP4 (used to map worker responses
+/// back to `&'static str`).
+pub const UNSUPPORTED_REASONS: &[&str] = &[
+    "fragmented mp4 (moof)",
+    "external data reference",
+    "data reference entry with a location",
+    "encrypted sample entry",
+    "AV1 video",
+    "MPEG-4 Part 2 video",
+    "Motion-JPEG video",
+    "video codec not on the allowlist",
+    "audio codec not on the allowlist",
+    "mp4a object type is not MPEG-4 Audio",
+    "AAC object type not on the allowlist",
+    "AAC program config element",
+    "esds with URL or unexpected descriptors",
+];
+
+fn unsupported(why: &'static str) -> MediaError {
+    debug_assert!(UNSUPPORTED_REASONS.contains(&why));
+    MediaError::UnsupportedFeature(why)
+}
+
+/// Every data reference must be self-contained (flag 1) and carry no location string.
+fn check_dref(d: &[u8], dref: &BoxRef) -> Result<(), MediaError> {
+    let bad = || MediaError::malformed("malformed mp4 dref");
+    let count = be32(d, dref.payload + 4).filter(|_| dref.payload + 8 <= dref.end).ok_or_else(bad)?;
+    let mut q = dref.payload + 8;
+    for _ in 0..count {
+        let size = be32(d, q).filter(|_| dref.end - q >= 12).ok_or_else(bad)? as usize;
+        if size < 12 || size > dref.end - q {
+            return Err(bad());
+        }
+        let flags = be32(d, q + 8).ok_or_else(bad)? & 0x00FF_FFFF;
+        if flags & 1 == 0 {
+            return Err(unsupported("external data reference"));
+        }
+        if size != 12 {
+            return Err(unsupported("data reference entry with a location"));
+        }
+        q += size;
+    }
+    Ok(())
+}
+
+/// One MPEG-4 descriptor (tag, body range) at `*q` within `d[..end]`.
+fn descriptor(d: &[u8], q: &mut usize, end: usize) -> Result<(u8, std::ops::Range<usize>), MediaError> {
+    let bad = || MediaError::malformed("malformed esds");
+    let tag = *d.get(*q).filter(|_| *q < end).ok_or_else(bad)?;
+    *q += 1;
+    let mut len = 0usize;
+    for i in 0..4 {
+        let b = *d.get(*q).filter(|_| *q < end).ok_or_else(bad)?;
+        *q += 1;
+        len = (len << 7) | usize::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            break;
+        }
+        if i == 3 {
+            return Err(bad());
+        }
+    }
+    if len > end - *q {
+        return Err(bad());
+    }
+    let r = *q..*q + len;
+    *q += len;
+    Ok((tag, r))
+}
+
+/// Accept only `esds` = ES_Descriptor(DecoderConfigDescriptor(objectTypeIndication 0x40,
+/// DecoderSpecificInfo = AAC-LC / HE-AAC / HE-AACv2 AudioSpecificConfig) [, SLConfigDescriptor]).
+fn check_esds(d: &[u8], esds: &BoxRef) -> Result<(), MediaError> {
+    let bad = || MediaError::malformed("malformed esds");
+    let extra = || unsupported("esds with URL or unexpected descriptors");
+    let end = esds.end;
+    let mut q = esds.payload + 4; // FullBox header
+    let (tag, es) = descriptor(d, &mut q, end)?;
+    if tag != 0x03 || q != end {
+        return Err(extra());
+    }
+    let mut q = es.start + 2; // ES_ID
+    let flags = *d.get(q).filter(|_| q < es.end).ok_or_else(bad)?;
+    q += 1;
+    if flags & 0x40 != 0 {
+        return Err(extra()); // URL_Flag: the stream lives elsewhere, named by a free-form URL
+    }
+    q += if flags & 0x80 != 0 { 2 } else { 0 } + if flags & 0x20 != 0 { 2 } else { 0 };
+    if q > es.end {
+        return Err(bad());
+    }
+    let (tag, dc) = descriptor(d, &mut q, es.end)?;
+    if tag != 0x04 || dc.len() < 13 {
+        return Err(bad());
+    }
+    // Optional SLConfigDescriptor; nothing else.
+    while q < es.end {
+        let (tag, body) = descriptor(d, &mut q, es.end)?;
+        if tag != 0x06 || body.len() != 1 {
+            return Err(extra());
+        }
+    }
+    if d[dc.start] != 0x40 {
+        return Err(unsupported("mp4a object type is not MPEG-4 Audio"));
+    }
+    let mut q = dc.start + 13;
+    let (tag, dsi) = descriptor(d, &mut q, dc.end)?;
+    if tag != 0x05 || q != dc.end {
+        return Err(extra());
+    }
+    check_audio_specific_config(&d[dsi])
+}
+
+/// AudioSpecificConfig: audio object type 2 (AAC-LC), or 5 / 29 (explicit SBR / PS signalling)
+/// over an AAC-LC core, with a channel configuration from the table (0 would mean an in-band
+/// program_config_element, which has a free-form comment field).
+fn check_audio_specific_config(asc: &[u8]) -> Result<(), MediaError> {
+    // Explicit HE-AAC signalling needs at most 5 bytes even with escaped sampling rates, plus
+    // the GASpecificConfig bits; anything longer has room for smuggled bytes.
+    if asc.len() > 8 {
+        return Err(unsupported("esds with URL or unexpected descriptors"));
+    }
+    let bad = || MediaError::malformed("truncated AudioSpecificConfig");
+    let object_type = |b: &mut BitReader| -> Option<u32> {
+        let t = b.get(5)?;
+        if t == 31 {
+            Some(32 + b.get(6)?)
+        } else {
+            Some(t)
+        }
+    };
+    let rate = |b: &mut BitReader| -> Option<()> {
+        if b.get(4)? == 15 {
+            b.get(24)?;
+        }
+        Some(())
+    };
+    let mut bits = BitReader { d: asc, pos: 0 };
+    let aot = object_type(&mut bits).ok_or_else(bad)?;
+    rate(&mut bits).ok_or_else(bad)?;
+    let channels = bits.get(4).ok_or_else(bad)?;
+    let core = match aot {
+        2 => 2,
+        5 | 29 => {
+            rate(&mut bits).ok_or_else(bad)?;
+            object_type(&mut bits).ok_or_else(bad)?
+        }
+        _ => return Err(unsupported("AAC object type not on the allowlist")),
+    };
+    if core != 2 {
+        return Err(unsupported("AAC object type not on the allowlist"));
+    }
+    if channels == 0 {
+        return Err(unsupported("AAC program config element"));
+    }
+    Ok(())
+}
+
+struct BitReader<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+
+impl BitReader<'_> {
+    fn get(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.d.get(self.pos / 8)?;
+            v = (v << 1) | u32::from((byte >> (7 - self.pos % 8)) & 1);
+            self.pos += 1;
+        }
+        Some(v)
+    }
+}
+
+/// Enforce the codec / data-reference allowlist for one track.
+fn check_allowlist(d: &[u8], t: &Track, handler: Option<[u8; 4]>) -> Result<(), MediaError> {
+    if let Some(dref) = &t.dref {
+        check_dref(d, dref)?;
+    }
+    let video = handler == Some(*b"vide");
+    if !video && handler != Some(*b"soun") {
+        return Ok(()); // non-AV tracks are zeroed wholesale
+    }
+    for (e, c) in t.entries.iter().zip(&t.configs) {
+        match (&e.typ, video) {
+            (b"avc1" | b"avc2" | b"avc3" | b"avc4" | b"hvc1" | b"hev1", true) => {}
+            (b"mp4a", false) => {
+                let esds = c.filter(|c| c.typ == *b"esds").ok_or_else(|| MediaError::malformed("mp4a sample entry without esds"))?;
+                check_esds(d, &esds)?;
+            }
+            (b"encv" | b"enca" | b"encs" | b"enct" | b"drmi" | b"drms", _) => return Err(unsupported("encrypted sample entry")),
+            (b"av01", _) => return Err(unsupported("AV1 video")),
+            (b"mp4v", _) => return Err(unsupported("MPEG-4 Part 2 video")),
+            (b"mjpa" | b"mjpb" | b"jpeg", _) => return Err(unsupported("Motion-JPEG video")),
+            (_, true) => return Err(unsupported("video codec not on the allowlist")),
+            (_, false) => return Err(unsupported("audio codec not on the allowlist")),
+        }
+    }
+    Ok(())
+}
+
+/// Scrub (`out` is `Some`) or verify (`out` is `None`) the sample data of every track: zero
 /// non-audio/video tracks and their sample descriptions, and turn SEI NAL units of H.264/HEVC
-/// video into filler. Tables and samples are always read from \`d\`.
+/// video into filler. Tables and samples are always read from `d`.
 fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> Result<(), MediaError> {
     let mdats: Vec<_> = boxes.iter().filter(|b| b.depth == 0 && b.typ == *b"mdat").map(|b| b.payload..b.end).collect();
     let mut budget = Budget::new(d.len());
@@ -782,18 +1284,31 @@ fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> 
         }
         let formats = t.entries.iter().zip(&t.configs).map(|(e, c)| nal_format(d, e, *c)).collect::<Result<Vec<_>, _>>()?;
         for (fmt, c) in formats.iter().zip(&t.configs) {
+            if let (Some(NalFormat { hevc: false, .. }), Some(c)) = (fmt, c) {
+                let (_, nals) = avcc_parse(d, c)?;
+                match out.as_deref_mut() {
+                    Some(o) => {
+                        for (r, _) in nals {
+                            to_filler(&mut o[r], false);
+                        }
+                    }
+                    None if !nals.is_empty() => return Err(MediaError::MetadataPresent(nals[0].1)),
+                    None => {}
+                }
+            }
             if let (Some(NalFormat { hevc: true, .. }), Some(c)) = (fmt, c) {
-                let (types, nals) = hvcc_sei(d, c, &mut budget)?;
+                let (types, nals, _) = hvcc_scan(d, c, &mut budget)?;
                 match out.as_deref_mut() {
                     Some(o) => {
                         for at in types {
                             o[at] = (o[at] & 0xC0) | 38;
                         }
-                        for r in nals {
+                        for (r, _) in nals {
                             to_filler(&mut o[r], true);
                         }
                     }
-                    None if !types.is_empty() || !nals.is_empty() => return Err(MediaError::MetadataPresent("mp4 SEI NAL unit")),
+                    None if !nals.is_empty() => return Err(MediaError::MetadataPresent(nals[0].1)),
+                    None if !types.is_empty() => return Err(MediaError::MetadataPresent("mp4 non-allowlisted NAL unit")),
                     None => {}
                 }
             }
@@ -806,14 +1321,14 @@ fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> 
                     .and_then(|i| formats.get(i as usize))
                     .ok_or_else(|| bad_table("sample description index out of range"))?;
                 let Some(fmt) = *fmt else { return Ok(()) };
-                let seis = sei_in_sample(&d[r.clone()], fmt, budget)?;
+                let nals = nals_to_scrub(&d[r.clone()], fmt, budget)?;
                 match out.as_deref_mut() {
                     Some(o) => {
-                        for s in seis {
+                        for (s, _) in nals {
                             to_filler(&mut o[r.start + s.start..r.start + s.end], fmt.hevc);
                         }
                     }
-                    None if !seis.is_empty() => return Err(MediaError::MetadataPresent("mp4 SEI NAL unit")),
+                    None if !nals.is_empty() => return Err(MediaError::MetadataPresent(nals[0].1)),
                     None => {}
                 }
                 Ok(())
@@ -828,22 +1343,23 @@ fn process_tracks(d: &[u8], boxes: &[BoxRef], mut out: Option<&mut Vec<u8>>) -> 
         let mut cursor = m.start;
         while let Some(c) = covered.get(next).filter(|c| c.start < m.end) {
             if c.start > cursor {
-                scrub_gap(d, out.as_deref_mut(), cursor..c.start)?;
+                zero_range(d, out.as_deref_mut(), cursor..c.start, "mp4 unreferenced mdat data")?;
             }
             cursor = cursor.max(c.end);
             next += 1;
         }
         if cursor < m.end {
-            scrub_gap(d, out.as_deref_mut(), cursor..m.end)?;
+            zero_range(d, out.as_deref_mut(), cursor..m.end, "mp4 unreferenced mdat data")?;
         }
     }
     Ok(())
 }
 
-fn scrub_gap(d: &[u8], out: Option<&mut Vec<u8>>, r: std::ops::Range<usize>) -> Result<(), MediaError> {
+/// Zero `r` in `out`, or (verifying) fail with `why` if `d[r]` is not all zero.
+fn zero_range(d: &[u8], out: Option<&mut Vec<u8>>, r: std::ops::Range<usize>, why: &'static str) -> Result<(), MediaError> {
     match out {
         Some(o) => o[r].fill(0),
-        None if d[r].iter().any(|&x| x != 0) => return Err(MediaError::MetadataPresent("mp4 unreferenced mdat data")),
+        None if d[r].iter().any(|&x| x != 0) => return Err(MediaError::MetadataPresent(why)),
         None => {}
     }
     Ok(())
@@ -890,13 +1406,40 @@ mod tests {
         let mut b = Budget::new(1 << 20);
         // SEI of length 2, empty NAL, IDR of length 1, short zero padding.
         let s = [0, 0, 0, 2, 0x06, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 0x65, 0, 0];
-        assert_eq!(sei_in_sample(&s, fmt, &mut b).unwrap(), vec![4..6]);
-        assert!(sei_in_sample(&[0, 0, 0, 9, 0x06], fmt, &mut b).is_err());
-        assert!(sei_in_sample(&[0, 0, 1], fmt, &mut b).is_err());
-        assert!(sei_in_sample(&[0xFF, 0xFF, 0xFF, 0xFF, 0x06], fmt, &mut b).is_err());
+        assert_eq!(nals_to_scrub(&s, fmt, &mut b).unwrap(), vec![(4..6, "mp4 SEI NAL unit")]);
+        assert!(nals_to_scrub(&[0, 0, 0, 9, 0x06], fmt, &mut b).is_err());
+        assert!(nals_to_scrub(&[0, 0, 1], fmt, &mut b).is_err());
+        assert!(nals_to_scrub(&[0xFF, 0xFF, 0xFF, 0xFF, 0x06], fmt, &mut b).is_err());
         let one = NalFormat { len_size: 1, hevc: true };
-        assert_eq!(sei_in_sample(&[1, 40 << 1, 2, 0x26, 0x01], one, &mut b).unwrap(), vec![1..2]);
+        assert_eq!(nals_to_scrub(&[1, 40 << 1, 2, 0x26, 0x01], one, &mut b).unwrap(), vec![(1..2, "mp4 SEI NAL unit")]);
         let mut tiny = Budget { samples: 0, nals: 1, bytes: 0 };
-        assert_eq!(sei_in_sample(&[1, 0x65, 1, 0x65], NalFormat { len_size: 1, hevc: false }, &mut tiny), Err(MediaError::LimitExceeded));
+        assert_eq!(nals_to_scrub(&[1, 0x65, 1, 0x65], NalFormat { len_size: 1, hevc: false }, &mut tiny), Err(MediaError::LimitExceeded));
+    }
+
+    #[test]
+    fn nal_allowlist_and_filler_canonical() {
+        let fmt = NalFormat { len_size: 1, hevc: false };
+        let mut b = Budget::new(1 << 20);
+        // Unspecified type 24, non-canonical filler, canonical filler, SPS.
+        let s = [3, 0x18, b'h', b'i', 3, 0x0C, 0x41, 0x80, 3, 0x0C, 0xFF, 0x80, 2, 0x67, 0x42];
+        let got = nals_to_scrub(&s, fmt, &mut b).unwrap();
+        assert_eq!(got, vec![(1..4, "mp4 non-allowlisted NAL unit"), (5..8, "mp4 non-allowlisted NAL unit")]);
+        let mut nal = [0x18, b'h', b'i'];
+        to_filler(&mut nal, false);
+        assert!(is_canonical_filler(&nal, false));
+        let mut h = [48 << 1, 0x01, 7, 7];
+        assert!(!nal_allowed(&h, true));
+        to_filler(&mut h, true);
+        assert!(is_canonical_filler(&h, true) && nal_verdict(&h, true).is_none());
+    }
+
+    #[test]
+    fn audio_specific_config() {
+        assert_eq!(check_audio_specific_config(&[0x12, 0x10]), Ok(())); // AAC-LC 44.1k stereo
+        assert_eq!(check_audio_specific_config(&[0x2B, 0x92, 0x08, 0x00]), Ok(())); // HE-AAC 22.05k stereo, ext 44.1k, LC core
+        assert_eq!(check_audio_specific_config(&[0x12, 0x00]), Err(MediaError::UnsupportedFeature("AAC program config element")));
+        assert_eq!(check_audio_specific_config(&[0x0A, 0x10]), Err(MediaError::UnsupportedFeature("AAC object type not on the allowlist")));
+        assert!(matches!(check_audio_specific_config(&[0x12]), Err(MediaError::Malformed(_))));
+        assert!(check_audio_specific_config(&[0x12, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }

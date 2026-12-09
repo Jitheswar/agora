@@ -36,11 +36,13 @@ struct Trk {
     stsz: Option<Vec<u8>>,
     stsc: Option<Vec<u8>>,
     offsets: Option<Vec<u64>>,
+    /// `dref` box (placed in `minf/dinf`); none by default.
+    dref: Option<Vec<u8>>,
 }
 
 impl Trk {
     fn new(handler: &[u8; 4], entry: Vec<u8>, samples: Vec<Vec<u8>>) -> Self {
-        Trk { handler: *handler, entry, samples, per_chunk: 2, co64: false, stsz: None, stsc: None, offsets: None }
+        Trk { handler: *handler, entry, samples, per_chunk: 2, co64: false, stsz: None, stsc: None, offsets: None, dref: None }
     }
 }
 
@@ -96,7 +98,8 @@ fn build(tracks: &[Trk]) -> Built {
             full(b"stco", &v)
         };
         let stbl = bx(b"stbl", &[stsd, stts, stsc, stsz, co].concat());
-        let minf = bx(b"minf", &stbl);
+        let dinf = t.dref.as_ref().map(|d| bx(b"dinf", d)).unwrap_or_default();
+        let minf = bx(b"minf", &[dinf, stbl].concat());
         let mdia = bx(b"mdia", &[full(b"mdhd", &mdhd), full(b"hdlr", &hdlr), minf].concat());
         traks.extend(bx(b"trak", &[full(b"tkhd", &tkhd), mdia].concat()));
     }
@@ -202,8 +205,8 @@ fn h264_sei_and_gpmd_track_are_scrubbed() {
     assert!(!contains(o, MARKER), "marker survived");
     assert!(!contains(o, "GoPro-META"), "gpmd sample entry survived");
     check(o).unwrap();
-    // Box layout unchanged.
-    let span = |b: &[u8]| mp4::walk(b).unwrap().iter().map(|x| (x.typ, x.start, x.end)).collect::<Vec<_>>();
+    // Box layout unchanged (only the gpmd sample entry is relabelled `free`).
+    let span = |b: &[u8]| mp4::walk(b).unwrap().iter().map(|x| (if &x.typ == b"gpmd" { *b"free" } else { x.typ }, x.start, x.end)).collect::<Vec<_>>();
     assert_eq!(span(input), span(o));
 
     let v = &built.samples[0];
@@ -271,11 +274,84 @@ fn other_non_av_handlers_are_zeroed() {
         assert!(!contains(&out, MARKER), "{}", String::from_utf8_lossy(h));
         check(&out).unwrap();
     }
-    // Audio samples are left alone.
-    let entry = bx(b"mp4a", &[0u8; 28]);
-    let built = build(&[Trk::new(b"soun", entry, vec![MARKER.as_bytes().to_vec()])]);
-    let out = mp4::sanitize(&built.file).unwrap().bytes;
-    assert!(contains(&out, MARKER));
+}
+
+/// mp4a sample entry with an esds whose DecoderSpecificInfo is `asc`.
+fn mp4a(oti: u8, asc: &[u8]) -> Vec<u8> {
+    let desc = |tag: u8, body: Vec<u8>| [vec![tag, body.len() as u8], body].concat();
+    let dsi = desc(5, asc.to_vec());
+    let dc = desc(4, [vec![oti, 0x15, 0, 0, 0], u32s(&[128_000, 128_000]), dsi].concat());
+    let es = desc(3, [vec![0, 1, 0], dc, desc(6, vec![2])].concat());
+    let mut p = vec![0u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 0, 0];
+    p.extend(u32s(&[44_100 << 16]));
+    p.extend(full(b"esds", &es));
+    bx(b"mp4a", &p)
+}
+
+#[test]
+fn aac_audio_is_accepted_and_left_alone() {
+    // AAC-LC, and explicit HE-AAC (object type 5 over an LC core).
+    for asc in [&[0x12u8, 0x10][..], &[0x2B, 0x92, 0x08, 0x00]] {
+        let built = build(&[Trk::new(b"soun", mp4a(0x40, asc), vec![MARKER.as_bytes().to_vec()])]);
+        check(&built.file).unwrap();
+        let out = mp4::sanitize(&built.file).unwrap().bytes;
+        // AAC raw data blocks are not parsed (documented residual): audio samples are untouched.
+        assert!(contains(&out, MARKER));
+        assert_eq!(out, built.file);
+    }
+}
+
+#[test]
+fn codecs_off_the_allowlist_are_rejected() {
+    let samples = || vec![len4(IDR)];
+    let self_ref = full(b"dref", &[&1u32.to_be_bytes()[..], &bx(b"url ", &[0, 0, 0, 1])].concat());
+    let external = full(b"dref", &[&1u32.to_be_bytes()[..], &bx(b"url ", b"    file:///home/alice/clip.mp4 ")].concat());
+    let located = full(b"dref", &[&1u32.to_be_bytes()[..], &bx(b"url ", b"   file:///x ")].concat());
+    let with_dref = |dref: &Vec<u8>| {
+        let mut t = Trk::new(b"vide", avc1(), samples());
+        t.dref = Some(dref.clone());
+        t
+    };
+    let sinf = bx(b"sinf", &bx(b"frma", b"avc1"));
+    let cases: Vec<(Trk, &str)> = vec![
+        (Trk::new(b"vide", visual_entry(b"av01", bx(b"av1C", &[0x81, 0, 0, 0])), samples()), "AV1 video"),
+        (Trk::new(b"vide", visual_entry(b"mp4v", Vec::new()), samples()), "MPEG-4 Part 2 video"),
+        (Trk::new(b"vide", visual_entry(b"mjpa", Vec::new()), samples()), "Motion-JPEG video"),
+        (Trk::new(b"vide", visual_entry(b"encv", [bx(b"avcC", &[1, 0x42, 0, 0x1E, 0xFF, 0xE0, 0]), sinf].concat()), samples()), "encrypted sample entry"),
+        (Trk::new(b"vide", visual_entry(b"vp09", Vec::new()), samples()), "video codec not on the allowlist"),
+        (Trk::new(b"vide", mp4a(0x40, &[0x12, 0x10]), samples()), "video codec not on the allowlist"),
+        (with_dref(&external), "external data reference"),
+        (with_dref(&located), "data reference entry with a location"),
+        (Trk::new(b"soun", bx(b"Opus", &[0u8; 28]), samples()), "audio codec not on the allowlist"),
+        (Trk::new(b"soun", bx(b"enca", &[0u8; 28]), samples()), "encrypted sample entry"),
+        (Trk::new(b"soun", mp4a(0x6B, &[0x12, 0x10]), samples()), "mp4a object type is not MPEG-4 Audio"),
+        (Trk::new(b"soun", mp4a(0x40, &[0x0A, 0x10]), samples()), "AAC object type not on the allowlist"),
+        (Trk::new(b"soun", mp4a(0x40, &[0x12, 0x00]), samples()), "AAC program config element"),
+    ];
+    for (trk, why) in cases {
+        let f = build(&[trk]).file;
+        assert_eq!(mp4::sanitize(&f).map(|_| ()), Err(MediaError::UnsupportedFeature(why)), "sanitize: {why}");
+        assert_eq!(check(&f), Err(MediaError::UnsupportedFeature(why)), "check_clean: {why}");
+        assert_eq!(sanitize(&f, &Limits::default(), SanitizeOpts::default()).map(|_| ()), Err(MediaError::UnsupportedFeature(why)));
+    }
+    // A self-contained dref is fine.
+    let f = build(&[with_dref(&self_ref)]).file;
+    check(&mp4::sanitize(&f).unwrap().bytes).unwrap();
+}
+
+#[test]
+fn unspecified_nal_types_become_filler() {
+    let vendor = [&[0x18u8][..], MARKER.as_bytes()].concat(); // H.264 type 24 (unspecified)
+    let dirty_filler = [&[0x0Cu8][..], MARKER.as_bytes(), &[0x80]].concat();
+    let sample = [len4(&vendor), len4(IDR), len4(&dirty_filler)].concat();
+    let built = build(&[Trk::new(b"vide", avc1(), vec![sample])]);
+    assert_eq!(check(&built.file), Err(MediaError::MetadataPresent("mp4 non-allowlisted NAL unit")));
+    let o = mp4::sanitize(&built.file).unwrap().bytes;
+    assert!(!contains(&o, MARKER));
+    check(&o).unwrap();
+    let r = built.samples[0][0].clone();
+    assert_filler(&o[r.start + 4..r.start + 4 + vendor.len()], false);
+    assert_filler(&o[r.end - dirty_filler.len()..r.end], false);
 }
 
 #[test]
@@ -432,12 +508,13 @@ fn malformed_tables_are_errors() {
 fn fragmented_mp4_is_unsupported() {
     let mut f = h264_file().file;
     f.extend(bx(b"moof", &full(b"mfhd", &1u32.to_be_bytes())));
-    assert_eq!(mp4::sanitize(&f), Err(MediaError::Unsupported));
-    assert_eq!(check(&f), Err(MediaError::Unsupported));
+    let want = Err(MediaError::UnsupportedFeature("fragmented mp4 (moof)"));
+    assert_eq!(mp4::sanitize(&f).map(|_| ()), want);
+    assert_eq!(check(&f), want);
 }
 
 /// Real encoder output: x264 writes its settings into a user-data SEI, and a mov_text subtitle
-/// track carries arbitrary text. Both must be gone and the video must still decode.
+/// track carries arbitrary text. Both must be gone, and the video and AAC audio must still decode.
 #[test]
 fn ffmpeg_x264_sei_and_subtitle_track() {
     if !have("ffmpeg") {
@@ -445,14 +522,17 @@ fn ffmpeg_x264_sei_and_subtitle_track() {
         return;
     }
     let dir = scratch_dir("sei");
+    // AAC audio (ffmpeg's encoder: AAC-LC) must pass the allowlist and be kept.
     let srt = dir.join("s.srt");
     std::fs::write(&srt, format!("1\n00:00:00,000 --> 00:00:00,900\n{MARKER}\n\n")).unwrap();
     let path = dir.join("in.mp4");
     let ok = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"])
+        .args(["-f", "lavfi", "-i", "sine=duration=1"])
         .arg("-i")
         .arg(&srt)
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:s", "mov_text"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:s"])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text"])
         .arg(&path)
         .status()
         .map(|s| s.success())
@@ -472,7 +552,7 @@ fn ffmpeg_x264_sei_and_subtitle_track() {
     check(&out).unwrap();
     let outp = dir.join("out.mp4");
     std::fs::write(&outp, &out).unwrap();
-    let dec = std::process::Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&outp).args(["-map", "0:v", "-f", "null", "-"]).output().unwrap();
+    let dec = std::process::Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&outp).args(["-map", "0:v", "-map", "0:a", "-f", "null", "-"]).output().unwrap();
     assert!(dec.status.success(), "decode failed: {}", String::from_utf8_lossy(&dec.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -486,6 +566,155 @@ fn ffmpeg_mp4_still_scrubs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- Box allowlist ----
+
+/// Append \`child\` to the moov box, which \`build\` places last.
+fn append_to_moov(file: &[u8], child: &[u8]) -> Vec<u8> {
+    let pos = file.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+    let mut f = file[..pos].to_vec();
+    let moov = &file[pos..];
+    f.extend(bx(b"moov", &[&moov[8..], child].concat()));
+    f
+}
+
+/// `input` must be rejected by check_clean for `why`, and sanitize must remove `markers` while
+/// keeping every surviving box in place.
+fn assert_scrubbed(input: &[u8], why: &str, markers: &[&str]) -> Vec<u8> {
+    match check(input) {
+        Err(MediaError::MetadataPresent(w)) => assert_eq!(w, why),
+        other => panic!("original must be rejected for {why}, got {other:?}"),
+    }
+    let out = mp4::sanitize(input).unwrap().bytes;
+    assert_eq!(out.len(), input.len());
+    for m in markers {
+        assert!(contains(input, m) && !contains(&out, m), "marker {m} survived");
+    }
+    check(&out).unwrap();
+    let span = |b: &[u8]| mp4::walk(b).unwrap().iter().filter(|x| &x.typ != b"free").map(|x| (x.start, x.end)).collect::<Vec<_>>();
+    // Every surviving box kept its position; nothing new appeared.
+    assert!(span(&out).iter().all(|s| span(input).contains(s)));
+    out
+}
+
+fn avc1_with(extra_children: &[u8], compressor: &str) -> Vec<u8> {
+    let mut e = avc1();
+    let name = compressor.as_bytes();
+    e[8 + 42] = name.len() as u8;
+    e[8 + 43..8 + 43 + name.len()].copy_from_slice(name);
+    e.extend_from_slice(extra_children);
+    let len = e.len() as u32;
+    e[..4].copy_from_slice(&len.to_be_bytes());
+    e
+}
+
+#[test]
+fn unknown_boxes_are_dropped() {
+    let base = mp4::sanitize(&h264_file().file).unwrap().bytes;
+    const BOX: &str = "mp4 non-allowlisted box";
+    // Unknown top-level box after moov.
+    let mut f = base.clone();
+    f.extend(bx(b"junk", MARKER.as_bytes()));
+    let out = assert_scrubbed(&f, BOX, &[MARKER]);
+    assert_eq!(&out[base.len() + 4..base.len() + 8], b"free");
+    // Unknown box inside moov.
+    let f = append_to_moov(&base, &bx(b"xyzw", &bx(b"name", MARKER.as_bytes())));
+    assert_scrubbed(&f, BOX, &[MARKER]);
+    // Unknown child of an avc1 sample entry next to avcC, plus a compressor name.
+    let samples = vec![len4(IDR)];
+    let entry = avc1_with(&bx(b"fooo", MARKER.as_bytes()), "");
+    let f = build(&[Trk::new(b"vide", entry, samples)]).file;
+    let out = assert_scrubbed(&f, BOX, &[MARKER]);
+    assert!(contains(&out, "avcC"));
+    // Compressor name alone.
+    let f = build(&[Trk::new(b"vide", avc1_with(&[], "SecretCam X1"), vec![len4(IDR)])]).file;
+    assert_scrubbed(&f, "mp4 vendor or name field", &["SecretCam"]);
+    // Optional stbl tables (here sgpd) are dropped too.
+    let f = append_to_moov(&base, &bx(b"trak", &bx(b"sgpd", MARKER.as_bytes())));
+    assert_scrubbed(&f, BOX, &[MARKER]);
+}
+
+#[test]
+fn colr_icc_profiles_are_dropped_and_nclx_kept() {
+    let icc = [&[0u8; 128][..], b"desc", MARKER.as_bytes()].concat();
+    let prof = bx(b"colr", &[&b"prof"[..], &icc].concat());
+    let nclx = bx(b"colr", &[&b"nclx"[..], &[0, 1, 0, 1, 0, 1, 0x80][..]].concat());
+    let f = build(&[Trk::new(b"vide", avc1_with(&[prof, nclx.clone()].concat(), ""), vec![len4(IDR)])]).file;
+    let out = assert_scrubbed(&f, "mp4 non-allowlisted box", &[MARKER]);
+    assert!(out.windows(nclx.len()).any(|w| w == nclx.as_slice()), "nclx colr kept intact");
+}
+
+#[test]
+fn trailing_bytes_in_allowlisted_boxes_are_zeroed() {
+    // avcC with bytes after the PPS list.
+    let mut e = avc1();
+    let tail = MARKER.as_bytes();
+    let pos = e.windows(4).position(|w| w == b"avcC").unwrap() - 4;
+    let avcc_len = u32::from_be_bytes(e[pos..pos + 4].try_into().unwrap()) as usize + tail.len();
+    e[pos..pos + 4].copy_from_slice(&(avcc_len as u32).to_be_bytes());
+    e.extend_from_slice(tail);
+    let n = e.len() as u32;
+    e[..4].copy_from_slice(&n.to_be_bytes());
+    let f = build(&[Trk::new(b"vide", e.clone(), vec![len4(IDR)])]).file;
+    let out = assert_scrubbed(&f, "mp4 trailing data in box", &[MARKER]);
+    // The parsed part of avcC (SPS/PPS) is untouched.
+    let parsed = &e[pos..e.len() - tail.len()];
+    let at = f.windows(parsed.len()).position(|w| w == parsed).unwrap();
+    assert_eq!(&out[at + 8..at + parsed.len()], &parsed[8..]);
+    // An SEI hidden in the avcC SPS list becomes filler.
+    let mut e = avc1();
+    let sps_at = e.windows(3).position(|w| w == [0x67, 0x42, 0xC0]).unwrap();
+    e[sps_at] = 0x06;
+    let f = build(&[Trk::new(b"vide", e, vec![len4(IDR)])]).file;
+    assert_eq!(check(&f), Err(MediaError::MetadataPresent("mp4 SEI NAL unit")));
+    check(&mp4::sanitize(&f).unwrap().bytes).unwrap();
+    // A stts with a hidden tail, and a handler name / QuickTime manufacturer.
+    let clean = mp4::sanitize(&h264_file().file).unwrap().bytes;
+    let pos = clean.windows(4).position(|w| w == b"stts").unwrap() - 4;
+    let mut g = clean.clone();
+    g[pos + 12..pos + 16].copy_from_slice(&0u32.to_be_bytes()); // entry_count 0: the entry is now trailing
+    g[pos + 16..pos + 20].copy_from_slice(b"TAIL");
+    assert_scrubbed(&g, "mp4 trailing data in box", &["TAIL"]);
+    let mut h = clean.clone();
+    let hd = h.windows(4).position(|w| w == b"hdlr").unwrap() - 4;
+    h[hd + 8 + 12..hd + 8 + 16].copy_from_slice(b"appl");
+    assert_scrubbed(&h, "mp4 vendor or name field", &["appl"]);
+}
+
+/// x265 stores its settings in an SEI inside \`hvcC\`; QuickTime output adds a minf \`hdlr\`,
+/// \`fiel\`, \`sdtp\` and a \`wide\` box. The scrubbed file must still decode.
+#[test]
+fn ffmpeg_x265_mov_decodes_after_scrub() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = scratch_dir("x265");
+    let path = dir.join("in.mov");
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"])
+        .args(["-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx265", "-tag:v", "hvc1", "-c:a", "aac"])
+        .args(["-metadata", "title=SECRET_TITLE"])
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("ffmpeg could not produce an x265 file; skipping");
+        return;
+    }
+    let input = std::fs::read(&path).unwrap();
+    assert!(contains(&input, "x265") && contains(&input, "SECRET_TITLE"));
+    let out = mp4::sanitize(&input).unwrap().bytes;
+    for m in ["x265", "SECRET_TITLE", "Lavf"] {
+        assert!(!contains(&out, m), "marker {m} survived");
+    }
+    check(&out).unwrap();
+    let outp = dir.join("out.mov");
+    std::fs::write(&outp, &out).unwrap();
+    let dec = std::process::Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&outp).args(["-f", "null", "-"]).output().unwrap();
+    assert!(dec.status.success(), "decode failed: {}", String::from_utf8_lossy(&dec.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// \`cargo test -p agora-media --test mp4_samples -- --ignored\` adds these files to the fuzz corpus.
 #[test]
 #[ignore]
@@ -496,7 +725,7 @@ fn write_fuzz_seeds() {
     let hevc = build(&[Trk::new(b"vide", entry, vec![[len4(&hev_nal(39, &sei_payload())), len4(&hev_nal(19, &[1, 2]))].concat()])]).file;
     let mut co64 = gpmd_track();
     co64.co64 = true;
-    for (name, f) in [("seed-h264-sei-gpmd", h264_file().file), ("seed-hevc-sei", hevc), ("seed-gpmd-co64", build(&[co64]).file)] {
+    for (name, f) in [("seed-h264-sei-gpmd", h264_file().file), ("seed-hevc-sei", hevc), ("seed-gpmd-co64", build(&[co64]).file), ("seed-aac", build(&[Trk::new(b"soun", mp4a(0x40, &[0x12, 0x10]), vec![vec![0x21, 0x10, 0x04]])]).file)] {
         std::fs::write(dir.join(name), f).unwrap();
     }
 }

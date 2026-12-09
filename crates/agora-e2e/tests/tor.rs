@@ -77,10 +77,16 @@ async fn socks_isolation_and_remote_dns() {
 
 /// Real Tor: two relays published as onion services (with onion PoW defenses);
 /// all client traffic goes through Tor's SOCKS port. One onion relay is killed
-/// mid-session and the client fails over. Run with: cargo test -p agora-e2e --test tor -- --ignored
+/// mid-session and the client fails over. Runs by default whenever a `tor`
+/// binary is installed (1-3 minutes; needs access to the Tor network). Set
+/// AGORA_SKIP_TOR=1 to skip it offline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the tor binary and Internet access to the Tor network (1-3 minutes)"]
 async fn real_tor_onion_services_with_failover() {
+    if std::env::var_os("AGORA_SKIP_TOR").is_some() { eprintln!("SKIP: AGORA_SKIP_TOR set"); return; }
+    if !std::process::Command::new("tor").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("SKIP: no tor binary on PATH; install tor to run the real onion-service E2E");
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let ports = [free_port(), free_port()];
     let tor = TorProc::start(&tmp.path().join("tor"), &ports);

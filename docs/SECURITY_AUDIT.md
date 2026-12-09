@@ -4,12 +4,12 @@ Results as of 2026-12-09. Reproduce each section with the commands shown.
 
 ## Tests: `cargo test --workspace`
 
-92 passed, 0 failed. 4 tests are ignored: the real-Tor test needs a `tor` binary, and the rest are generators.
+105 passed, 0 failed, including the real-Tor onion-service failover test. That test runs by default when `tor` is installed; set AGORA_SKIP_TOR=1 to skip it offline. 3 tests are ignored: they are corpus and seed generators.
 
 | suite | proves |
 |---|---|
 | `agora-e2e/tests/failover.rs` | Relays are killed, wiped and restarted mid-session. Publishing and reading keep working, and the wiped relay is repaired, including the charter. |
-| `agora-e2e/tests/tor.rs` (`--ignored`) | Two real Tor onion-service relays. One is killed, and the client fails over over Tor. Passed in 88 s. |
+| `agora-e2e/tests/tor.rs` | Two real Tor onion-service relays. One is killed, and the client fails over over Tor. Runs in the default suite whenever `tor` is installed, and passed in the final run. |
 | `agora-e2e/tests/tor.rs` | The SOCKS layer always sends hostnames (ATYP=DOMAIN). Each persona and the shared fetches use distinct random isolation tokens. When a seized relay is replaced, each persona's events are re-sent only on that persona's own circuit. |
 | `agora-e2e/tests/leak_audit.rs` | The real `agora` binary runs a full session under an LD_PRELOAD shim (`tools/leakcheck`): init, create, post with an image, sync, feed, persona switch, comment, vote, media download. Result: **11 connections, all to the SOCKS port; 0 DNS lookups.** |
 | `agora-e2e/tests/web_ui.rs` | The browser UI end to end: login token, session cookie, Host/CSRF/Origin rejection, CSP and other headers, posting with an image over multipart, serving the sanitized image, comments, votes, saving, moderation, data saver, XSS escaping, no external references. Also checks that media loads by hash from community servers when the post's URL is dead. |
@@ -35,11 +35,15 @@ All scenarios pass on all 5 seeds. Summary in THREAT_MODEL.md. Baseline without 
 | links_theme | link sanitizer, theme parser, control stripping, endpoint parser | 2.3M |
 | trust | structure-aware vote graphs → trust and ranking (finite, bounded) | 0.26M |
 | blossom_auth | Authorization header parsing | 16.7M |
-| media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite (including the SEI and sample-table scrubber), check_clean, pHash | 11.3M |
+| media (4 targets, `crates/agora-media/fuzz`) | image sanitize, MP4 rewrite (codec, box and NAL allowlists, sample-table scrubber), check_clean, pHash | 13.8M |
 
 **0 crashes and 0 panics in product code.** One finding came from the harness itself. A too-naive assertion (`!url.contains("utm_")`) fired on a hostname that happened to contain "utm_". The harness now parses query keys; there was no product bug.
 
 Seed corpora: `cargo test -p agora-e2e --test fuzz_seeds -- --ignored`.
+
+## Low-end devices
+
+See PERFORMANCE.md. The real client and UI ran under a 1-CPU, 25 %-quota, 256 MiB cgroup: feeds take 0.1 s warm, and peak memory is 191 MiB for a 75k-event stress cache. The benchmark found an out-of-memory kill on save, which was fixed by moving to the streaming store format.
 
 ## Dependencies: `cargo audit`
 
@@ -73,4 +77,4 @@ Residual risks are documented in THREAT_MODEL.md.
 
 ## Signed release
 
-`scripts/release.sh` built and signed the release. `agora-release verify dist 91e6fa0d8da2403db8e8615bb8b0a1db107f1ff234c1ec93045d04f1615113d5` reports "OK: signature valid, 4 artifacts verified". The release key fingerprint is in RELEASES.md.
+`scripts/release.sh` built and signed v0.1.0, and `agora-release verify` checks it against the key in RELEASES.md. It is published as a GitHub release with SHA256SUMS and SHA256SUMS.sig.

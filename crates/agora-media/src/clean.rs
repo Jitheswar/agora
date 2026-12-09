@@ -12,11 +12,14 @@ use crate::{mp4, sniff, MediaError, MediaKind};
 ///   are rejected, as are CRC errors and data after `IEND`.
 /// * GIF: comment and plain-text extensions, application extensions other than a bare
 ///   `NETSCAPE2.0`/`ANIMEXTS1.0` loop count, unknown extensions and data after the trailer.
-/// * MP4: any `udta`/`meta`/`uuid`/other metadata box, non-zero `mvhd`/`tkhd`/`mdhd` times,
-///   non-zero `free`/`skip` padding, SEI NAL units in H.264/HEVC video samples, and non-zero
+/// * MP4: any box outside the allowlist in [`crate::mp4`] (`udta`, `meta`, `uuid`, unknown boxes,
+///   …), non-zero `mvhd`/`tkhd`/`mdhd` times, vendor/name fields or trailing bytes in allowlisted boxes,
+///   non-zero `free`/`skip` padding, SEI and other non-allowlisted NAL units in H.264/HEVC video
+///   samples, and non-zero
 ///   sample data or sample descriptions in tracks that are neither audio nor video (timed
-///   metadata, subtitles, timecode, …) or in `mdat` bytes no track references. Fragmented MP4 is
-///   rejected as unsupported.
+///   metadata, subtitles, timecode, …) or in `mdat` bytes no track references. Codecs, encryption,
+///   external data references and fragmented files outside the allowlist in [`crate::mp4`] fail
+///   with [`MediaError::UnsupportedFeature`].
 /// * WebP is never accepted (clients convert it during [`crate::sanitize`]).
 ///
 /// `kind` must match the file's magic bytes.
@@ -248,4 +251,8 @@ pub(crate) const METADATA_REASONS: &[&str] = &[
     "mp4 non-AV track sample data",
     "mp4 non-AV sample description",
     "mp4 unreferenced mdat data",
+    "mp4 non-allowlisted NAL unit",
+    "mp4 non-allowlisted box",
+    "mp4 vendor or name field",
+    "mp4 trailing data in box",
 ];

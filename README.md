@@ -108,7 +108,9 @@ Shortened ids work wherever they're unambiguous, so you don't have to type the f
 | report spam or abuse | `agora report <id> spam "why"` |
 | appeal a removal | `agora appeal <community-id> <mod-action-id> "why it should be restored"` |
 | see what moderators did | `agora mod log <community-id>` |
-| save mobile data | `agora settings data-saver on` (images aren't downloaded automatically) |
+| save mobile data | `agora settings data-saver on` (images aren't downloaded automatically; smaller cache) |
+| change the look | Settings → Theme (light, dark, high contrast, sepia) and accent colour |
+| re-rank my feed with a plugin | Settings → Ranking plugins → upload a `.wasm` file (sandboxed: no network, files or keys) |
 | hide or boost things in my feed | write rules in a text file (e.g. `hide if title contains "spoiler"`), then `agora settings rules myrules.txt` |
 | check whether the servers are reachable | `agora community health <community-id>` |
 | erase everything right now | `agora panic-wipe` |
@@ -158,6 +160,7 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 * **[Threat model](docs/THREAT_MODEL.md):** what Agora defends against, what it doesn't, and residual risks
 * **[Security audit](docs/SECURITY_AUDIT.md):** fuzzing, leak audits, red-team results
 * **[Releases](docs/RELEASES.md):** signed binaries and how to verify them
+* **[Performance](docs/PERFORMANCE.md):** measured under phone-class CPU and memory limits
 
 | crate | role |
 |---|---|
@@ -174,7 +177,8 @@ Running a relay helps keep communities alive. One binary serves posts and media,
 
 ```sh
 cargo test --workspace                                        # all tests, including failover and leak audit
-cargo test -p agora-e2e --test tor -- --ignored --nocapture   # real Tor onion services (needs tor installed)
+# the real-Tor onion-service E2E runs as part of the suite whenever `tor` is installed (AGORA_SKIP_TOR=1 skips it)
+scripts/lowend-bench.sh                                       # low-end device benchmark (needs systemd user scopes)
 cargo run --release -p agora-sim -- 5                         # red-team report
 ```
 

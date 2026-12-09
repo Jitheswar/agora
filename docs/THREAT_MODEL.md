@@ -39,24 +39,29 @@
 * **Media:**
   * Images are decoded and re-encoded inside a sandboxed worker, which drops EXIF, XMP, ICC and comments.
   * An optional "unlink" step adds ±1 perturbation to pixels, so identical uploads from two personas have different hashes.
-  * **MP4 is scrubbed in place**, with sizes and offsets unchanged:
-    * Metadata boxes (udta, meta, uuid/XMP, ©xyz GPS, …) become zeroed `free` boxes.
-    * mvhd/tkhd/mdhd timestamps and `hdlr` names are zeroed.
-    * H.264 and HEVC SEI NAL units (encoder strings, camera user data) are rewritten as filler of the same size.
-    * Every non-audio/video track has its samples and descriptions zeroed: GoPro `gpmd` GPS telemetry, `camm` camera motion, subtitles, timecode.
+  * **MP4 is scrubbed in place and fails closed**, with sizes and offsets unchanged:
+    * **Codec allowlist.** Only H.264/HEVC video and AAC audio (LC or HE-AAC, without a free-text program config) are accepted. AV1, MPEG-4 Part 2, Motion-JPEG, VP9, Opus, encrypted entries, external data references and fragmented files are refused.
+    * **Box allowlist.** Every box anywhere in the file that isn't on an explicit list of structural and codec boxes, each kept only under its proper parent, becomes a zeroed `free` box. This covers udta, meta, uuid/XMP, GPS atoms and any unknown or vendor box. ICC colour profiles are dropped.
+    * **Blanked fields inside kept boxes:**
+      * creation/modification times;
+      * `hdlr` names and manufacturer;
+      * encoder "compressorname" and vendor fields;
+      * any bytes after a box's defined fields.
+    * **NAL allowlist in every video sample.** SEI (encoder strings, camera user data), reserved and vendor NAL types, and non-standard filler all become standard filler of the same size.
+    * **Non-audio/video tracks** (GoPro `gpmd` GPS telemetry, `camm` camera motion, subtitles, timecode) have their samples and sample entries zeroed.
     * Bytes in `mdat` that no track references are zeroed.
-    * Fragmented MP4 is refused rather than half-scrubbed.
-    * The sanitizer re-checks its own output and fails closed.
-    * *Proof:* `agora-media/tests/mp4_samples.rs`, including a real ffmpeg/x264 file that still decodes after scrubbing.
-  * `check_clean` verifies the output.
+    * The sanitizer re-checks its own output with `check_clean`, which rejects any non-allowlisted box, NAL unit or leftover field.
+    * *Proof:* `agora-media/tests/mp4_samples.rs`. It includes real ffmpeg x264 + AAC + subtitle and x265 + AAC QuickTime files, which still decode after scrubbing.
+  * **Kept:** numeric playback fields such as brands, timescales, durations, track IDs, matrix, language, profile/level and bitrates.
   * **Residual:**
-    * Pixels and audio are not re-encoded, so image content, sensor noise, or a voice can still identify someone.
-    * In-band metadata of less common codecs (AV1 metadata OBUs, MPEG-4 Part 2 user data, Motion-JPEG EXIF) and AAC fill data are not scrubbed.
+    * Pixels and audio samples are not re-encoded, so image or video content, sensor noise or a voice can still identify someone.
+    * AAC fill and data-stream elements inside audio frames are not parsed. They are audio-bitstream internals, not container metadata.
     * Never post originals you've shared elsewhere.
 * **Links:** No link previews are fetched. Links are shown, never auto-loaded. Tracking parameters (utm_*, fbclid, gclid, …) and fragments are removed, and URLs carrying credentials are rejected. Hosts are shown in their punycode form, which exposes IDN homographs.
 * **Plugins and themes:**
   * WASM plugins get no imports at all (no I/O, clock, or network), 200k fuel per call, and 1 MiB of memory. They return only a number.
-  * Themes are a validated palette.
+  * Plugins are installed from a file or through the browser UI. The UI rejects any module that imports anything.
+  * Themes are a validated palette. In the browser UI, themes are fixed built-in CSS, and the only user-supplied value is an accent colour restricted to `#rrggbb`. They are served as a same-origin stylesheet, so the CSP still forbids inline styles.
   * Terminal control characters are stripped from all rendered content.
 
 ### Local web UI (`agora ui`)
@@ -143,7 +148,13 @@ Known residual risks:
 
 ### Device
 
-* **Store.** The store is a single file encrypted with XChaCha20-Poly1305 under a key from Argon2id (19 MiB, 2 iterations; configurable). Writes are atomic through a temporary file and rename. A byte budget evicts old cached content.
+* **Store.**
+  * The store is a single file encrypted with the XChaCha20-Poly1305 STREAM construction in 64 KiB chunks, under a key from Argon2id (19 MiB, 2 iterations; configurable).
+  * Truncation, reordering and tampering are detected.
+  * Plaintext never touches disk and is never held in memory as a whole.
+  * Writes are atomic through a temporary file and rename.
+  * A byte budget evicts old cached content: 32 MiB by default, 16 MiB in data-saver mode.
+  * Plugins installed from the UI are kept inside the encrypted store.
 * **Panic wipe.** Overwrites the store and deletes it. Residual: SSD wear levelling and filesystem journals may keep old blocks, so use full-disk encryption.
 * **Shell history.** `--body -` and `comment <id> -` read from stdin, keeping text out of shell history and `ps`.
 * The passphrase is read without echo. `AGORA_PASSPHRASE` exists for automation; avoid it on shared machines.

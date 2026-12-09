@@ -9,6 +9,11 @@ pub enum MediaError {
     /// The format is not recognised or not supported for this operation.
     #[error("unsupported media format")]
     Unsupported,
+    /// The format is supported in general, but this file uses a feature that is not on the
+    /// allowlist (e.g. an MP4 codec whose in-band metadata cannot be scrubbed, encryption,
+    /// external data references, fragmented MP4).
+    #[error("unsupported media feature: {0}")]
+    UnsupportedFeature(&'static str),
     /// The input is structurally invalid.
     #[error("malformed media: {0}")]
     Malformed(String),

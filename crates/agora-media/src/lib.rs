@@ -80,11 +80,14 @@ pub struct Sanitized {
 ///   re-encoded from pixels, so no ancillary data can survive. The EXIF orientation (JPEG/PNG/WebP)
 ///   is applied to the pixels before the EXIF block is discarded, so photos keep their upright
 ///   orientation.
-/// * MP4/MOV: metadata boxes are overwritten in place by zero-filled `free` boxes of the same
-///   size and header timestamps are zeroed; SEI NAL units in H.264/HEVC video become filler NAL
-///   units of the same size and the samples of non-audio/video tracks (GPS telemetry, subtitles,
-///   timecode, …) are zeroed. Nothing is moved, so offsets stay valid and the output has exactly
-///   the input's length. Fragmented MP4 is rejected. See [`mp4`].
+/// * MP4/MOV: every box outside a playback allowlist is overwritten in place by a zero-filled
+///   `free` box of the same size, and timestamps, vendor/name fields and trailing bytes of the
+///   allowed boxes are zeroed; SEI (and other non-allowlisted) NAL units in
+///   H.264/HEVC video become filler NAL units of the same size, and the samples of
+///   non-audio/video tracks (GPS telemetry, subtitles, timecode, …) and unreferenced `mdat` bytes
+///   are zeroed. Nothing is moved, so offsets stay valid and the output has exactly the input's
+///   length. Only H.264/HEVC video and AAC audio are accepted; other codecs, encryption, external
+///   data references and fragmented MP4 fail with [`MediaError::UnsupportedFeature`]. See [`mp4`].
 ///
 /// The output always passes [`check_clean`].
 pub fn sanitize(bytes: &[u8], limits: &Limits, opts: SanitizeOpts) -> Result<Sanitized, MediaError> {

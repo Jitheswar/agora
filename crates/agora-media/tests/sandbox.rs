@@ -67,6 +67,12 @@ fn phash_and_check_clean_in_sandbox() {
     assert_eq!(sandboxed(worker(), WorkerOp::CheckClean, &png_with_metadata(8, 8), T), Err(MediaError::MetadataPresent("PNG tEXt chunk")));
     assert_eq!(sandboxed(worker(), WorkerOp::CheckClean, b"garbage", T), Err(MediaError::Unsupported));
     assert!(matches!(sandboxed(worker(), WorkerOp::PerceptualHash, &minimal_mp4(), T), Err(MediaError::Unsupported)));
+    // UnsupportedFeature reasons survive the worker protocol.
+    // (minimal_mp4 ends in a to-end-of-file box, so insert the moof right after ftyp.)
+    let mut fragmented = minimal_mp4();
+    let ftyp_len = u32::from_be_bytes(fragmented[..4].try_into().unwrap()) as usize;
+    fragmented.splice(ftyp_len..ftyp_len, mp4_box(b"moof", &[]));
+    assert_eq!(sandboxed(worker(), WorkerOp::CheckClean, &fragmented, T), Err(MediaError::UnsupportedFeature("fragmented mp4 (moof)")));
 }
 
 #[test]

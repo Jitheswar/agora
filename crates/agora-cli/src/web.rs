@@ -105,7 +105,7 @@ fn back(f: &F) -> Redirect {
 
 fn shell(title: &str, nav: &str, body: &str) -> String {
     format!(concat!("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">",
-        "<meta name=referrer content=no-referrer><title>{} · Agora</title><link rel=stylesheet href=\"/style.css\"></head><body>",
+        "<meta name=referrer content=no-referrer><title>{} · Agora</title><link rel=stylesheet href=\"/style.css\"><link rel=stylesheet href=\"/theme.css\"></head><body>",
         "<header><a class=brand href=\"/\">agora</a>{}</header><main>{}</main></body></html>"), esc(title), nav, body)
 }
 
@@ -143,6 +143,9 @@ pub fn router(ui: Arc<Ui>) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/style.css", get(css))
+        .route("/theme.css", get(theme_css))
+        .route("/plugin", post(plugin_add).layer(DefaultBodyLimit::max(2 << 20)))
+        .route("/plugin/remove", post(plugin_remove))
         .route("/login", get(login))
         .route("/c/:id", get(community))
         .route("/c/:id/modlog", get(modlog))
@@ -181,7 +184,7 @@ async fn guard(State(ui): State<Arc<Ui>>, req: Request, next: Next) -> Response 
         return (StatusCode::FORBIDDEN, "bad host").into_response();
     }
     let path = req.uri().path().to_string();
-    if path != "/login" && path != "/style.css" {
+    if path != "/login" && path != "/style.css" && path != "/theme.css" {
         let cookie_name = format!("agora_{p}=");
         let ok = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).map(str::trim)
             .any(|c| c.strip_prefix(&cookie_name).is_some_and(|t| ct_eq(t, &ui.token)));
@@ -223,6 +226,54 @@ fn harden(mut r: Response) -> Response {
 }
 
 async fn css() -> Response { ([(header::CONTENT_TYPE, "text/css")], CSS).into_response() }
+
+const THEMES: &[(&str, &str)] = &[
+    ("auto", ""),
+    ("light", ":root{--bg:#f6f7f9;--card:#fff;--fg:#1c1e21;--muted:#6b7280;--accent:#3b5bdb;--line:#e5e7eb}"),
+    ("dark", ":root{--bg:#121417;--card:#1b1e23;--fg:#e6e8eb;--muted:#9aa1ab;--accent:#91a7ff;--line:#2b3037}"),
+    ("contrast", ":root{--bg:#000;--card:#000;--fg:#fff;--muted:#e0e0e0;--accent:#ffd400;--up:#ff8c00;--down:#7fbfff;--warn:#ff5c5c;--line:#fff}a{text-decoration:underline}"),
+    ("sepia", ":root{--bg:#f4ecd8;--card:#fbf5e6;--fg:#3b2f1e;--muted:#7a6a52;--accent:#8b4513;--line:#e0d3b8}"),
+];
+
+/// "#rrggbb" only: nothing else reaches the stylesheet.
+fn valid_accent(s: &str) -> bool { s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()) }
+
+/// The user's theme as a same-origin stylesheet (CSP forbids inline styles).
+async fn theme_css(State(ui): State<Arc<Ui>>, headers: HeaderMap) -> Response {
+    // Unauthenticated callers (no cookie) just get the default look.
+    let p = ui.port;
+    let authed = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).map(str::trim)
+        .any(|c| c.strip_prefix(&format!("agora_{p}=")).is_some_and(|t| ct_eq(t, &ui.token)));
+    let mut css = String::new();
+    if authed {
+        let a = ui.a.lock().await;
+        let s = &a.store.data.settings;
+        css.push_str(THEMES.iter().find(|t| t.0 == s.web_theme).map(|t| t.1).unwrap_or(""));
+        if let Some(acc) = s.web_accent.as_deref().filter(|a| valid_accent(a)) { css.push_str(&format!(":root{{--accent:{acc}}}")); }
+    }
+    ([(header::CONTENT_TYPE, "text/css"), (header::CACHE_CONTROL, "no-store")], css).into_response()
+}
+
+async fn plugin_add(State(ui): State<Arc<Ui>>, mut mp: Multipart) -> R {
+    let (mut csrf, mut name, mut bytes) = (String::new(), String::from("plugin"), Vec::new());
+    while let Some(f) = mp.next_field().await? {
+        match f.name().unwrap_or("") {
+            "csrf" => csrf = f.text().await?,
+            "wasm" => { name = f.file_name().unwrap_or("plugin.wasm").to_string(); bytes = f.bytes().await?.to_vec(); }
+            _ => {}
+        }
+    }
+    if !ct_eq(&csrf, &ui.csrf) { return Err(UiErr(StatusCode::FORBIDDEN, "missing or bad CSRF token".into())); }
+    if bytes.is_empty() { return Err(bad("choose a .wasm file")); }
+    ui.a.lock().await.add_plugin_bytes(&name, &bytes)?;
+    Ok(Redirect::to("/settings").into_response())
+}
+
+async fn plugin_remove(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
+    let i: usize = field(&f, "i").parse().map_err(|_| bad("bad plugin"))?;
+    ui.a.lock().await.remove_plugin(i)?;
+    Ok(Redirect::to("/settings").into_response())
+}
 
 async fn login(State(ui): State<Arc<Ui>>, Query(q): Query<F>) -> Response {
     if !ct_eq(field(&q, "t"), &ui.token) { return (StatusCode::FORBIDDEN, "bad login token").into_response(); }
@@ -289,6 +340,8 @@ async fn community(State(ui): State<Arc<Ui>>, Path(id): Path<String>, Query(q): 
         if let Some((_, _, from)) = f.via { meta.push_str(&format!(" · crossposted from {}", short(&from.to_hex()))); }
         if !f.post.media.is_empty() { meta.push_str(&format!(" · {} {}", f.post.media.len(), if data_saver { "media (data saver)" } else { "media" })); }
         if let Some(l) = &f.link { meta.push_str(&format!(" · {}{}", esc(&l.host), if l.suspicious { " ⚠" } else { "" })); }
+        if f.multiplier > 1.0 { meta.push_str(" · <span title=\"your feed rules or plugins\">↑ boosted by you</span>"); }
+        if f.multiplier < 1.0 { meta.push_str(" · <span title=\"your feed rules or plugins\">↓ demoted by you</span>"); }
         b.push_str(&format!("<article class=\"item{}\"><div class=votes>{}<span class=score>{:.0}</span>{}</div>{thumb}<div><a class=title href=\"/p/{pid}\">{}</a>{}{}<div class=muted>{meta}</div></div></article>",
             if f.removed { " removed" } else { "" },
             ui.button("/vote", &[("target", &pid), ("dir", "1"), ("back", &here)], "▲", "up"), f.score,
@@ -489,6 +542,7 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
     let a = ui.a.lock().await;
     let s = a.store.data.settings.clone();
     let personas = a.personas();
+    let plugins = a.plugin_names();
     drop(a);
     let chk = |b: bool| if b { " checked" } else { "" };
     let mut b = format!(concat!("<div class=card><h2>Settings</h2><form method=post action=\"/settings\">{}",
@@ -496,7 +550,15 @@ async fn settings(State(ui): State<Arc<Ui>>) -> R {
         "<label class=row><input type=checkbox name=show_removed value=1{}> Show text of removed posts (marked as removed)</label>",
         "<label>Wait before a different persona posts (seconds, randomized; makes your personas harder to link)<input type=number min=0 max=3600 name=persona_switch_secs value={}></label>",
         "<label>Feed rules (one per line, e.g. <code>hide if title contains \"spoiler\"</code>, <code>boost 2 if has_media</code>)<textarea name=rules rows=4>{}</textarea></label>",
-        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, esc(&s.rules));
+        "<label>Theme<select name=web_theme>{}</select></label>",
+        "<label>Accent colour (optional)<input name=web_accent placeholder=\"#3b5bdb\" pattern=\"#[0-9a-fA-F]{{6}}\" value=\"{}\"></label>",
+        "<button>Save settings</button></form></div>"), ui.csrf(), chk(s.data_saver), chk(s.show_removed), s.persona_switch_secs, esc(&s.rules),
+        THEMES.iter().map(|t| format!("<option{}>{}</option>", if t.0 == s.web_theme { " selected" } else { "" }, t.0)).collect::<String>(),
+        esc(s.web_accent.as_deref().unwrap_or("")));
+    b.push_str("<div class=card><h2>Ranking plugins</h2><p class=muted>Plugins are small WebAssembly programs that re-rank your feed on this device. They run in a sandbox with no access to the network, files, clock or your keys, and with strict time and memory limits; they can only return a score multiplier or “hide”.</p><ul class=list>");
+    if plugins.is_empty() { b.push_str("<li class=muted>No plugins installed.</li>"); }
+    for (i, n) in plugins.iter().enumerate() { b.push_str(&format!("<li>{} {}</li>", esc(n), ui.button("/plugin/remove", &[("i", &i.to_string())], "remove", "danger"))); }
+    b.push_str(&format!("</ul><form method=post action=\"/plugin\" enctype=\"multipart/form-data\">{}<label>Add a plugin (.wasm exporting <code>score</code>)<input type=file name=wasm accept=\".wasm,application/wasm\" required></label><button>Install</button></form></div>", ui.csrf()));
     b.push_str("<div class=card><h2>Personas</h2><p class=muted>Each persona has its own key and its own Tor circuits. Nobody can tell two personas belong to the same person.</p><ul class=list>");
     for p in personas { b.push_str(&format!("<li>#{} {} <code>{}</code></li>", p.index, esc(&p.label), p.pubkey)); }
     b.push_str(&format!("</ul><form method=post action=\"/persona/new\">{}<label>New persona name (only you see this)<input name=label required maxlength=40></label><button>Create persona</button></form></div>", ui.csrf()));
@@ -652,6 +714,10 @@ async fn settings_save(State(ui): State<Arc<Ui>>, Form(f): Form<F>) -> R {
     a.store.data.settings.data_saver = field(&f, "data_saver") == "1";
     a.store.data.settings.show_removed = field(&f, "show_removed") == "1";
     if let Ok(s) = field(&f, "persona_switch_secs").parse::<u64>() { a.store.data.settings.persona_switch_secs = s.min(3600); }
+    let th = field(&f, "web_theme");
+    if THEMES.iter().any(|t| t.0 == th) { a.store.data.settings.web_theme = th.to_string(); }
+    let acc = field(&f, "web_accent").trim();
+    a.store.data.settings.web_accent = if acc.is_empty() { None } else if valid_accent(acc) { Some(acc.to_ascii_lowercase()) } else { return Err(bad("accent must look like #3b5bdb")) };
     a.save()?;
     Ok(Redirect::to("/settings").into_response())
 }

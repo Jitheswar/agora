@@ -83,6 +83,7 @@ pub(crate) mod status {
     pub const METADATA: u8 = 5;
     pub const ENCODE: u8 = 6;
     pub const SANDBOX: u8 = 7;
+    pub const UNSUPPORTED_FEATURE: u8 = 8;
 }
 
 /// Encode an error as a worker response (status byte + message).
@@ -91,6 +92,7 @@ pub fn encode_error(e: &MediaError) -> Vec<u8> {
     let (code, msg): (u8, &str) = match e {
         MediaError::TooLarge => (status::TOO_LARGE, ""),
         MediaError::Unsupported => (status::UNSUPPORTED, ""),
+        MediaError::UnsupportedFeature(m) => (status::UNSUPPORTED_FEATURE, m),
         MediaError::Malformed(m) => (status::MALFORMED, m),
         MediaError::LimitExceeded => (status::LIMIT, ""),
         MediaError::MetadataPresent(m) => (status::METADATA, m),
@@ -128,6 +130,12 @@ fn decode_response(op: WorkerOp, out: &[u8]) -> Result<WorkerOutput, MediaError>
         status::OK => {}
         status::TOO_LARGE => return Err(MediaError::TooLarge),
         status::UNSUPPORTED => return Err(MediaError::Unsupported),
+        status::UNSUPPORTED_FEATURE => {
+            let m = msg();
+            return Err(MediaError::UnsupportedFeature(
+                crate::mp4::UNSUPPORTED_REASONS.iter().copied().find(|r| *r == m).unwrap_or("unsupported feature (reported by worker)"),
+            ));
+        }
         status::MALFORMED => return Err(MediaError::Malformed(msg())),
         status::LIMIT => return Err(MediaError::LimitExceeded),
         status::METADATA => return Err(MediaError::MetadataPresent(metadata_reason(&msg()))),

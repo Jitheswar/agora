@@ -139,3 +139,54 @@ fn media_fetch_falls_back_to_community_servers_by_hash() {
     run(&["media", &post, out.to_str().unwrap()]);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
 }
+
+/// Themes and WASM ranking plugins through the browser UI, including hostile input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_ui_themes_and_plugins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bins = build_bins();
+    let relay = RelayProc::start(&tmp.path().join("r"), free_port(), "");
+    let store = tmp.path().join("u.store");
+    let mut cmd = std::process::Command::new(bins.join("agora"));
+    cmd.env("AGORA_PASSPHRASE", "correct horse battery").env("AGORA_STORE", &store).arg("--dev-loopback");
+    assert!(std::process::Command::new(bins.join("agora")).env("AGORA_PASSPHRASE", "correct horse battery").env("AGORA_STORE", &store).args(["--dev-loopback", "init"]).status().unwrap().success());
+    let (mut child, port, token) = spawn_ui(&mut cmd);
+    let (cookie, csrf) = login(port, &token).await;
+    let ck = ("Cookie", cookie.as_str());
+    let urlenc = ("Content-Type", "application/x-www-form-urlencoded");
+    let r = http(port, "POST", "/create", &[ck, urlenc], &form(&[("csrf", &csrf), ("name", "t"), ("relays", &relay.ws())])).await;
+    let c = r.headers["location"].trim_start_matches("/c/").to_string();
+    let bnd = "zz";
+    let mp = multipart(bnd, &[("csrf", &csrf), ("community", &c), ("title", "plain post"), ("body", "")], None);
+    assert_eq!(http(port, "POST", "/post", &[ck, ("Content-Type", &format!("multipart/form-data; boundary={bnd}"))], &mp).await.status, 303);
+
+    // theme + accent; CSS injection through the accent is refused
+    let s = |theme: &str, acc: &str| form(&[("csrf", &csrf), ("web_theme", theme), ("web_accent", acc), ("persona_switch_secs", "0"), ("rules", "")]);
+    assert_eq!(http(port, "POST", "/settings", &[ck, urlenc], &s("contrast", "#12ab34")).await.status, 303);
+    let css = http(port, "GET", "/theme.css", &[ck], b"").await.text();
+    assert!(css.contains("--bg:#000") && css.contains("--accent:#12ab34"), "{css}");
+    assert_eq!(http(port, "POST", "/settings", &[ck, urlenc], &s("dark", "red}body{background:url(http://x)")).await.status, 400);
+    assert!(!http(port, "GET", "/theme.css", &[ck], b"").await.text().contains("url("));
+    assert!(http(port, "GET", "/theme.css", &[], b"").await.text().is_empty(), "no settings leak without the session");
+
+    // plugin: doubles every score -> feed says "boosted by you"
+    let sig = "(param f64 f64 f64 f64 f64 f64 f64 f64) (result f64)";
+    let good = wat::parse_str(format!("(module (memory 1) (func (export \"score\") {sig} f64.const 2))")).unwrap();
+    let up = |bytes: &[u8]| multipart(bnd, &[("csrf", &csrf)], Some(("wasm", "application/wasm", bytes)));
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let r = http(port, "POST", "/plugin", &[ck, ("Content-Type", &ct)], &up(&good)).await;
+    assert_eq!(r.status, 303, "{}", r.text());
+    let feed = http(port, "GET", &format!("/c/{c}?sort=new"), &[ck], b"").await.text();
+    assert!(feed.contains("boosted by you"), "{feed}");
+    // a plugin that imports anything (here: a host function) is rejected
+    let evil = wat::parse_str(format!("(module (import \"env\" \"net\" (func)) (func (export \"score\") {sig} f64.const 1))")).unwrap();
+    assert_eq!(http(port, "POST", "/plugin", &[ck, ("Content-Type", &ct)], &up(&evil)).await.status, 400);
+    // CSRF is enforced on the multipart plugin upload too
+    let nocsrf = multipart(bnd, &[], Some(("wasm", "application/wasm", &good)));
+    assert_eq!(http(port, "POST", "/plugin", &[ck, ("Content-Type", &ct)], &nocsrf).await.status, 403);
+    let settings = http(port, "GET", "/settings", &[ck], b"").await.text();
+    assert_eq!(settings.matches("action=\"/plugin/remove\"").count(), 1);
+    assert_eq!(http(port, "POST", "/plugin/remove", &[ck, urlenc], &form(&[("csrf", &csrf), ("i", "0")])).await.status, 303);
+    assert!(!http(port, "GET", &format!("/c/{c}?sort=new"), &[ck], b"").await.text().contains("boosted by you"));
+    child.kill().ok(); child.wait().ok();
+}

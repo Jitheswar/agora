@@ -8,6 +8,11 @@ publish = false
 
 [dependencies]
 tokio.workspace = true
+# for the lowend-bench binary
+agora-proto = { path = "../agora-proto" }
+agora-core = { path = "../agora-core" }
+agora-client = { path = "../agora-client" }
+rand.workspace = true
 
 [dev-dependencies]
 agora-proto = { path = "../agora-proto" }

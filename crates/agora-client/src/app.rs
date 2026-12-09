@@ -67,7 +67,16 @@ pub struct Agora {
     pow_cache: HashMap<String, PowPolicy>,
     rules: RuleSet,
     plugins: Vec<Plugin>,
+    /// Per-community trust model cache: (validity key, built at, model).
+    tm_cache: std::sync::Mutex<HashMap<EventId, TrustCacheEntry>>,
 }
+
+/// Trust model, deduplicated votes and moderation state of one community.
+pub type TrustBundle = (TrustModel, Vec<trust::VoteRec>, ModState);
+/// (validity key, built at unix secs, model)
+type TrustCacheEntry = (u64, u64, Arc<TrustBundle>);
+/// Rebuild the cached trust model at least this often (account ages advance).
+const TRUST_CACHE_SECS: u64 = 300;
 
 #[derive(Clone, Debug)]
 pub struct PersonaInfo { pub index: u32, pub label: String, pub pubkey: PubKey }
@@ -133,7 +142,10 @@ impl Agora {
         for p in &store.data.settings.plugins {
             if let Ok(b) = std::fs::read(p) { if let Ok(pl) = Plugin::load(&b) { plugins.push(pl); } }
         }
-        Ok(Self { store, pool, opts, read_iso: keystore::isolation_token("r"), media_iso: keystore::isolation_token("m"), repair_iso: keystore::isolation_token("x"), pow_cache: HashMap::new(), rules, plugins })
+        for (_, hx) in &store.data.settings.plugin_blobs {
+            if let Ok(b) = hex::decode(hx) { if let Ok(pl) = Plugin::load(&b) { plugins.push(pl); } }
+        }
+        Ok(Self { store, pool, opts, read_iso: keystore::isolation_token("r"), media_iso: keystore::isolation_token("m"), repair_iso: keystore::isolation_token("x"), pow_cache: HashMap::new(), rules, plugins, tm_cache: Default::default() })
     }
 
     pub fn save(&self) -> Result<()> { Ok(self.store.save()?) }
@@ -410,7 +422,24 @@ impl Agora {
     }
 
     /// Build the trust model for a community (on-device only).
-    pub fn trust_model(&self, c: &EventId) -> Result<(TrustModel, Vec<trust::VoteRec>, ModState)> {
+    /// Build (or reuse) the trust model for a community (on-device only). Cached
+    /// until events, personas, trusted keys or the fork view change, or for at
+    /// most TRUST_CACHE_SECS.
+    pub fn trust_model(&self, c: &EventId) -> Result<Arc<TrustBundle>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.store.version, &self.store.data.trusted, self.store.data.personas.len(), self.store.data.communities.get(c).map(|j| &j.mod_override), self.store.data.settings.show_removed).hash(&mut h);
+        let key = h.finish();
+        let t = now();
+        if let Some((k, built, m)) = self.tm_cache.lock().unwrap_or_else(|e| e.into_inner()).get(c) {
+            if *k == key && t.saturating_sub(*built) < TRUST_CACHE_SECS { return Ok(m.clone()); }
+        }
+        let m = Arc::new(self.build_trust_model(c)?);
+        self.tm_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(*c, (key, t, m.clone()));
+        Ok(m)
+    }
+
+    fn build_trust_model(&self, c: &EventId) -> Result<TrustBundle> {
         let (st, ms) = self.moderation(c)?;
         let votes: Vec<_> = self.events_of_kind(c, VOTE).filter_map(|e| model::parse_vote(e).ok().map(|v| (v, self.effective_ts(e)))).collect();
         let votes = trust::latest_votes(votes);
@@ -435,7 +464,8 @@ impl Agora {
     }
 
     pub fn feed(&mut self, c: &EventId, sort: Sort, limit: usize) -> Result<Vec<FeedItem>> {
-        let (model, votes, ms) = self.trust_model(c)?;
+        let tb = self.trust_model(c)?;
+        let (model, votes, ms) = (&tb.0, &tb.1, &tb.2);
         let deleted = self.deleted(c);
         let show_removed = self.store.data.settings.show_removed;
         let saved: HashSet<EventId> = self.store.data.saved.iter().map(|s| s.0).collect();
@@ -460,7 +490,7 @@ impl Agora {
             show_removed || !(ms.is_hidden(id, &actor) || ms.is_hidden(&p.id, &p.author) || deleted.contains(id) || deleted.contains(&p.id))
         }).map(|(id, (p, via, ts))| ItemMeta { id: *id, author: via.map_or(p.author, |v| v.1), ts: *ts, comments: comments.get(&p.id).copied().unwrap_or(0) }).collect();
         let t = now();
-        let mut scored = rank::score_all(&model, &items, &votes, t);
+        let mut scored = rank::score_all(model, &items, votes, t);
         let mut mult: HashMap<EventId, f64> = HashMap::new();
         let mut hidden: HashSet<EventId> = HashSet::new();
         for s in &scored {
@@ -504,11 +534,12 @@ impl Agora {
         let pe = self.store.get(post).ok_or_else(|| Error::Msg("unknown post".into()))?;
         let p = model::parse_post(&pe.ev).map_err(|e| Error::Msg(e.to_string()))?;
         let c = p.community;
-        let (model, votes, ms) = self.trust_model(&c)?;
+        let tb = self.trust_model(&c)?;
+        let (model, votes, ms) = (&tb.0, &tb.1, &tb.2);
         let deleted = self.deleted(&c);
         let cms: Vec<_> = self.events_of_kind(&c, COMMENT).filter_map(|e| model::parse_comment(e).ok()).filter(|cm| cm.root == *post).collect();
         let items: Vec<ItemMeta> = cms.iter().map(|cm| ItemMeta { id: cm.id, author: cm.author, ts: cm.created_at, comments: 0 }).collect();
-        let scored: HashMap<EventId, rank::Scored> = rank::score_all(&model, &items, &votes, now()).into_iter().map(|s| (s.id, s)).collect();
+        let scored: HashMap<EventId, rank::Scored> = rank::score_all(model, &items, votes, now()).into_iter().map(|s| (s.id, s)).collect();
         let mut children: HashMap<EventId, Vec<&model::Comment>> = HashMap::new();
         for cm in &cms { children.entry(cm.parent).or_default().push(cm); }
         for v in children.values_mut() {
@@ -529,9 +560,10 @@ impl Agora {
     }
 
     pub fn mod_queue(&self, c: &EventId) -> Result<Vec<ReportGroup>> {
-        let (model, _, _) = self.trust_model(c)?;
+        let tb = self.trust_model(c)?;
+        let model = &tb.0;
         let reports: Vec<_> = self.events_of_kind(c, REPORT).filter_map(|e| model::parse_report(e).ok()).collect();
-        Ok(rank::triage_reports(&model, &reports))
+        Ok(rank::triage_reports(model, &reports))
     }
 
     // ------------------------------------------------------------ actions
@@ -648,6 +680,31 @@ impl Agora {
         self.plugins.push(Plugin::load(&b).map_err(|e| Error::Msg(e.to_string()))?);
         self.store.data.settings.plugins.push(path.to_path_buf());
         self.save()
+    }
+    /// Install a WASM ranking plugin from bytes; it is validated (no imports,
+    /// fuel/memory caps) and stored inside the encrypted store.
+    pub fn add_plugin_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let pl = Plugin::load(bytes).map_err(|e| Error::Msg(e.to_string()))?;
+        self.store.data.settings.plugin_blobs.push((name.chars().filter(|c| !c.is_control()).take(60).collect(), hex::encode(bytes)));
+        self.reload_plugins(Some(pl));
+        self.save()
+    }
+    /// Names of installed plugins (file-path plugins first, then stored ones).
+    pub fn plugin_names(&self) -> Vec<String> {
+        self.store.data.settings.plugins.iter().map(|p| p.display().to_string()).chain(self.store.data.settings.plugin_blobs.iter().map(|b| b.0.clone())).collect()
+    }
+    /// Remove plugin number i (in plugin_names() order).
+    pub fn remove_plugin(&mut self, i: usize) -> Result<()> {
+        let np = self.store.data.settings.plugins.len();
+        if i < np { self.store.data.settings.plugins.remove(i); } else if i - np < self.store.data.settings.plugin_blobs.len() { self.store.data.settings.plugin_blobs.remove(i - np); } else { return msg("no such plugin"); }
+        self.reload_plugins(None);
+        self.save()
+    }
+    fn reload_plugins(&mut self, _added: Option<Plugin>) {
+        let mut v = Vec::new();
+        for p in &self.store.data.settings.plugins { if let Ok(b) = std::fs::read(p) { if let Ok(pl) = Plugin::load(&b) { v.push(pl); } } }
+        for (_, hx) in &self.store.data.settings.plugin_blobs { if let Ok(b) = hex::decode(hx) { if let Ok(pl) = Plugin::load(&b) { v.push(pl); } } }
+        self.plugins = v;
     }
     pub fn set_data_saver(&mut self, on: bool) -> Result<()> { self.store.data.settings.data_saver = on; self.save() }
 
